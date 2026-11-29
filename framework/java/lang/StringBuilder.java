@@ -4,7 +4,7 @@ package java.lang;
  * Character buffer allows string concatenation. javac translates all `a + b` operations on String
  * into StringBuilder so this class must run as soon as possible.
  */
-public final class StringBuilder implements CharSequence, Appendable {
+public final class StringBuilder implements java.io.Serializable, CharSequence, Appendable {
 
     private char[] buf;
     private int count;
@@ -91,23 +91,34 @@ public final class StringBuilder implements CharSequence, Appendable {
             str = "null";
         }
         int n = str.length();
+        if (n == 0) return this;
         ensure(count + n);
-        for (int i = 0; i < n; i++) {
-            buf[count + i] = str.charAt(i);
-        }
+        str.getChars(0, n, buf, count);
         count += n;
         return this;
     }
 
     public StringBuilder append(CharSequence csq) {
-        return csq == null ? append("null") : append(csq, 0, csq.length());
+        if (csq == null) return append("null");
+        if (csq instanceof String) return append((String) csq);
+        return append(csq, 0, csq.length());
     }
 
     public StringBuilder append(CharSequence csq, int start, int end) {
         if (csq == null) {
-            return append("null");
+            csq = "null";
         }
-        ensure(count + (end - start));
+        if (start < 0 || start > end || end > csq.length()) {
+            throw new IndexOutOfBoundsException();
+        }
+        int n = end - start;
+        if (n == 0) return this;
+        ensure(count + n);
+        if (csq instanceof String) {
+            ((String) csq).getChars(start, end, buf, count);
+            count += n;
+            return this;
+        }
         for (int i = start; i < end; i++) {
             buf[count++] = csq.charAt(i);
         }
@@ -154,7 +165,17 @@ public final class StringBuilder implements CharSequence, Appendable {
     }
 
     public StringBuilder appendCodePoint(int codePoint) {
-        return append((char) codePoint);
+        if (codePoint < 0 || codePoint > 0x10FFFF) {
+            throw new IllegalArgumentException();
+        }
+        if (codePoint < 0x10000) {
+            return append((char) codePoint);
+        }
+        int u = codePoint - 0x10000;
+        ensure(count + 2);
+        buf[count++] = (char) (0xD800 + (u >>> 10));
+        buf[count++] = (char) (0xDC00 + (u & 0x3FF));
+        return this;
     }
 
     public StringBuilder insert(int offset, String str) {
@@ -165,11 +186,10 @@ public final class StringBuilder implements CharSequence, Appendable {
             throw new StringIndexOutOfBoundsException(offset);
         }
         int n = str.length();
+        if (n == 0) return this;
         ensure(count + n);
         System.arraycopy(buf, offset, buf, offset + n, count - offset);
-        for (int i = 0; i < n; i++) {
-            buf[offset + i] = str.charAt(i);
-        }
+        str.getChars(0, n, buf, offset);
         count += n;
         return this;
     }

@@ -24,13 +24,15 @@ std::string shader(std::string source);
 std::string uniform_name(const char* name);
 void program_changed(unsigned program);
 void use_program(unsigned program);
-void binary_loaded();
+void binary_loaded(unsigned program = 0);
 void context_changed();
 void context_destroyed(void* context);
+void reset();
 void active_uniform(int capacity, int* length, unsigned* type, char* name);
 
 class DrawScope {
     int active_ = 0;
+    bool restored_ = false;
     std::vector<std::pair<int, unsigned>> saved_;
 public:
     DrawScope();

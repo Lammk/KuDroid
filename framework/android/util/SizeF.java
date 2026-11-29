@@ -26,7 +26,7 @@ import static com.android.internal.util.Preconditions.checkArgumentFinite;
  * Width and height are finite values stored as a floating point representation.
  * </p>
  */
-public final class SizeF {
+public final class SizeF implements android.os.Parcelable {
     /**
      * Create a new immutable SizeF instance.
      *
@@ -158,6 +158,30 @@ public final class SizeF {
     public int hashCode() {
         return Float.floatToIntBits(mWidth) ^ Float.floatToIntBits(mHeight);
     }
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(android.os.Parcel out, int flags) {
+        out.writeFloat(mWidth);
+        out.writeFloat(mHeight);
+    }
+
+    public static final android.os.Parcelable.Creator<SizeF> CREATOR =
+            new android.os.Parcelable.Creator<SizeF>() {
+                @Override
+                public SizeF createFromParcel(android.os.Parcel in) {
+                    return new SizeF(in.readFloat(), in.readFloat());
+                }
+
+                @Override
+                public SizeF[] newArray(int size) {
+                    return new SizeF[size];
+                }
+            };
 
     private final float mWidth;
     private final float mHeight;

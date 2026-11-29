@@ -27,13 +27,13 @@ extern "C" int bionic_pthread_mutexattr_gettype(void* attr, int* type) {
 
 
 extern "C" int bionic_pthread_mutex_trylock(void* guestMutex) {
-    HostMutex* host = host_mutex_for(guestMutex);
+    auto host = host_mutex_for(guestMutex);
     if (!host) return EINVAL;
     const int rc = ::pthread_mutex_trylock(&host->mutex);
     if (rc == 0 && host->track_owner) {
         host->owner.store(current_thread_id(), std::memory_order_relaxed);
     }
-    return rc;
+    return rc != 0 ? guest_errno(rc) : 0;
 }
 
 extern "C" int bionic_pthread_key_create(void* guestKey, void (*destructor)(void*)) {
@@ -142,16 +142,42 @@ extern "C" int bionic_sigaction(int signum, const void* act, void* oldact) {
                                     static_cast<kudroid::GuestSigaction*>(oldact));
 }
 
-// rt_sigaction is what a guest reaches through syscall(). Same call: bionic's
-// sigaction() is a thin wrapper over it, and the sigset size argument only matters for
-// ILP32, where sigset_t is too small for the real-time signals.
+// Linux arm64 kernel rt_sigaction struct layout differs from bionic userspace sigaction:
+// kernel puts sa_handler@0, sa_flags@8, sa_restorer@16, sa_mask@24.
+struct GuestKernelSigaction {
+    void* sa_handler_or_sigaction;
+    uint64_t sa_flags;
+    void (*sa_restorer)(void);
+    uint64_t sa_mask;
+};
+
 extern "C" int bionic_rt_sigaction(int signum, const void* act, void* oldact,
                                    size_t sigsetsize) {
     if (sigsetsize != sizeof(uint64_t)) {
         errno = EINVAL;
         return -1;
     }
-    return bionic_sigaction(signum, act, oldact);
+    kudroid::GuestSigaction translatedAct{};
+    const kudroid::GuestSigaction* actPtr = nullptr;
+    if (act) {
+        const auto* kact = static_cast<const GuestKernelSigaction*>(act);
+        translatedAct.sa_flags = static_cast<int32_t>(static_cast<uint32_t>(kact->sa_flags));
+        translatedAct.sa_handler_or_sigaction = kact->sa_handler_or_sigaction;
+        translatedAct.sa_mask = kact->sa_mask;
+        translatedAct.sa_restorer = kact->sa_restorer;
+        actPtr = &translatedAct;
+    }
+    kudroid::GuestSigaction translatedOld{};
+    kudroid::GuestSigaction* oldPtr = oldact ? &translatedOld : nullptr;
+    const int rc = bionic_sigaction(signum, actPtr, oldPtr);
+    if (rc == 0 && oldact) {
+        auto* kold = static_cast<GuestKernelSigaction*>(oldact);
+        kold->sa_handler_or_sigaction = translatedOld.sa_handler_or_sigaction;
+        kold->sa_flags = static_cast<uint64_t>(static_cast<uint32_t>(translatedOld.sa_flags));
+        kold->sa_restorer = translatedOld.sa_restorer;
+        kold->sa_mask = translatedOld.sa_mask;
+    }
+    return rc;
 }
 
 static pthread_key_t tls_key;
@@ -314,6 +340,12 @@ extern "C" int kudroid_tls_stub_params(int64_t* tsdSlotOffset, int64_t* tlsPoint
 } // namespace
 
 namespace kudroid {
+static std::atomic<uint64_t> g_tlsTrapCount{0};
+
+extern "C" uint64_t kudroid_tls_trap_count(void) {
+    return g_tlsTrapCount.load(std::memory_order_relaxed);
+}
+
 bool bionic_handle_tpidr_trap(void* ucontext) {
     (void)ucontext;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -327,6 +359,7 @@ bool bionic_handle_tpidr_trap(void* ucontext) {
     if ((inst & 0xFFE0001F) == 0xD4200000) {
         uint32_t imm16 = (inst >> 5) & 0xFFFF;
         if (imm16 >= 0x1000 && imm16 < 0x1020) { // 0x1000 to 0x101F
+            g_tlsTrapCount.fetch_add(1, std::memory_order_relaxed);
             uint32_t reg = imm16 - 0x1000;
 
             ::pthread_once(&tls_key_once, init_tls_key);
@@ -341,8 +374,16 @@ bool bionic_handle_tpidr_trap(void* ucontext) {
             }
             char* tls_ptr = tls_base ? (static_cast<char*>(tls_base) + kTlsSlotOffset) : nullptr;
             
-            // Write the TLS pointer into the faulting thread's register state
-            uc->uc_mcontext->__ss.__x[reg] = reinterpret_cast<uint64_t>(tls_ptr);
+            // Write the TLS pointer into the faulting thread's register state.
+            const uint64_t tls_val = reinterpret_cast<uint64_t>(tls_ptr);
+            if (reg < 29) {
+                uc->uc_mcontext->__ss.__x[reg] = tls_val;
+            } else if (reg == 29) {
+                uc->uc_mcontext->__ss.__fp = tls_val;
+            } else if (reg == 30) {
+                uc->uc_mcontext->__ss.__lr = tls_val;
+            }
+            // reg == 31 is XZR: discard write without touching __sp.
             
             // Advance PC to skip the BRK instruction
             uc->uc_mcontext->__ss.__pc += 4;

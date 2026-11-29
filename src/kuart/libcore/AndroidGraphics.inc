@@ -1,7 +1,68 @@
+// Reads a Java shader description; the arrays stay owned by the Java heap.
+// params: geometry[4] then the pixel-to-shader affine transform[6].
+static bool ReadShaderSpec(int kind, DexArray* params, DexArray* colors, DexArray* stops, DexArray* texels,
+                           int texWidth, int texHeight, int tiles, ShaderSpec* spec) {
+    if (kind <= kShaderNone || kind > kShaderBitmap || params == nullptr || params->length < 10) return false;
+    const auto* p = reinterpret_cast<const float*>(params->Data());
+    for (int i = 0; i < 10; ++i) {
+        if (!std::isfinite(p[i])) return false;
+    }
+    spec->kind = kind;
+    for (int i = 0; i < 4; ++i) spec->geom[i] = p[i];
+    for (int i = 0; i < 6; ++i) spec->m[i] = p[4 + i];
+    spec->tileX = std::clamp(tiles & 0xf, 0, 2);
+    spec->tileY = std::clamp((tiles >> 4) & 0xf, 0, 2);
+    if (kind == kShaderBitmap) {
+        if (texels == nullptr || texWidth <= 0 || texHeight <= 0 ||
+            static_cast<int64_t>(texWidth) * texHeight > texels->length) {
+            return false;
+        }
+        spec->pixels = reinterpret_cast<const uint32_t*>(texels->Data());
+        spec->width = texWidth;
+        spec->height = texHeight;
+        return true;
+    }
+    if (colors == nullptr || colors->length < 1 || (stops != nullptr && stops->length < colors->length)) {
+        return false;
+    }
+    spec->colors = reinterpret_cast<const uint32_t*>(colors->Data());
+    spec->count = static_cast<int>(colors->length);
+    spec->stops = stops != nullptr ? reinterpret_cast<const float*>(stops->Data()) : nullptr;
+    return true;
+}
+
 bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const DexValue* args,
                                     size_t num_args, DexValue* result) {
+    if (std::strcmp(name, "native_setBlendMode") == 0) {
+        if (num_args < 1) return false;
+        JavaCanvasRenderer::getInstance().setBlendMode(args[0].i);
+        return true;
+    }
+    if (std::strcmp(name, "native_setShader") == 0) {
+        // (int kind, float[] params, int[] colors, float[] stops, int[] texels, int texWidth,
+        //  int texHeight, int tiles, int alpha, int filterColor, int filterMode); kind 0 clears.
+        if (num_args < 11) return false;
+        ShaderSpec spec;
+        if (args[0].i == kShaderNone ||
+            !ReadShaderSpec(args[0].i, reinterpret_cast<DexArray*>(args[1].l), reinterpret_cast<DexArray*>(args[2].l),
+                            reinterpret_cast<DexArray*>(args[3].l), reinterpret_cast<DexArray*>(args[4].l),
+                            args[5].i, args[6].i, args[7].i, &spec)) {
+            JavaCanvasRenderer::getInstance().clearShader();
+        } else {
+            JavaCanvasRenderer::getInstance().setShader(spec, args[8].i, static_cast<uint32_t>(args[9].i),
+                                                        args[10].i);
+        }
+        return true;
+    }
+    if (std::strcmp(name, "native_saveLayer") == 0) {
+        // (float left, float top, float right, float bottom, boolean bounded, int alpha, int mode)
+        if (num_args < 7) return false;
+        *result = DexValue::Int(JavaCanvasRenderer::getInstance().saveLayer(
+            args[0].f, args[1].f, args[2].f, args[3].f, args[4].i != 0, args[5].i, args[6].i) ? 1 : 0);
+        return true;
+    }
     if (std::strcmp(name, "native_filterColor") == 0) {
-        result->i = static_cast<int32_t>(FilterPixelColor(args[0].i, args[1].i, args[2].i));
+        *result = DexValue::Int(static_cast<int32_t>(FilterPixelColor(args[0].i, args[1].i, args[2].i)));
         return true;
     }
     if (std::strcmp(name, "native_blitBitmap") == 0) {
@@ -31,20 +92,18 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
         std::vector<uint32_t> snapshot;
         if (source == target) { snapshot.assign(pixels, pixels + source->length); pixels = snapshot.data(); }
         auto* output = reinterpret_cast<uint32_t*>(target->Data());
+        // Optional (int mode, boolean alphaMask, int maskColor) after the filter arguments.
+        const int mode = num_args >= 24 ? args[21].i : -1;
+        const bool alphaMask = num_args >= 24 && args[22].i != 0;
+        const uint32_t maskColor = num_args >= 24 ? static_cast<uint32_t>(args[23].i) : 0;
         for (int y = y0; y < y1; ++y) {
             const int py = sy + static_cast<int>(std::clamp((y + 0.5 - dy) / dh * height, 0.0, static_cast<double>(height - 1)));
             for (int x = x0; x < x1; ++x) {
                 const int px = sx + static_cast<int>(std::clamp((x + 0.5 - dx) / dw * width, 0.0, static_cast<double>(width - 1)));
-                const uint32_t pixel = ModulatePixelAlpha(FilterPixelColor(pixels[py * sw + px], args[19].i, args[20].i), args[18].i);
-                const uint32_t sa = pixel >> 24;
-                if (sa == 0) continue;
+                const uint32_t texel = alphaMask ? AlphaMaskPixel(pixels[py * sw + px], maskColor) : pixels[py * sw + px];
+                const uint32_t pixel = ModulatePixelAlpha(FilterPixelColor(texel, args[19].i, args[20].i), args[18].i);
                 uint32_t& dst = output[y * tw + x];
-                if (sa == 255) { dst = pixel; continue; }
-                const uint32_t da = dst >> 24, inverse = 255 - sa, denominator = sa * 255 + da * inverse;
-                auto mix = [&](int shift) {
-                    return (((pixel >> shift) & 255) * sa * 255 + ((dst >> shift) & 255) * da * inverse + denominator / 2) / denominator;
-                };
-                dst = ((denominator + 127) / 255) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0);
+                dst = BlendPixel(dst, pixel, mode);
             }
         }
         return true;
@@ -56,7 +115,8 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
     if (std::strcmp(name, "native_drawRect") == 0) {
         JavaCanvasRenderer::getInstance().drawRect(
             args[0].f, args[1].f, args[2].f, args[3].f,
-            static_cast<uint32_t>(args[4].i));
+            static_cast<uint32_t>(args[4].i),
+            num_args >= 7 ? args[5].i : 0, num_args >= 7 ? args[6].f : 1.0f);
         return true;
     }
     if (std::strcmp(name, "native_drawText") == 0) {
@@ -85,7 +145,8 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
             auto* pixels = reinterpret_cast<uint32_t*>(arr + 1);
             JavaCanvasRenderer::getInstance().drawBitmap(
                 pixels, args[1].i, args[2].i, args[3].f, args[4].f,
-                num_args >= 8 ? args[5].i : 255, num_args >= 8 ? args[6].i : 0, num_args >= 8 ? args[7].i : -1);
+                num_args >= 8 ? args[5].i : 255, num_args >= 8 ? args[6].i : 0, num_args >= 8 ? args[7].i : -1,
+                num_args >= 10 && args[8].i != 0, num_args >= 10 ? static_cast<uint32_t>(args[9].i) : 0);
         }
         return true;
     }
@@ -100,7 +161,8 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
             JavaCanvasRenderer::getInstance().drawBitmapRegion(
                 pixels, args[1].i, args[2].i, args[3].i, args[4].i,
                 args[5].i, args[6].i, args[7].f, args[8].f, args[9].f, args[10].f,
-                num_args >= 14 ? args[11].i : 255, num_args >= 14 ? args[12].i : 0, num_args >= 14 ? args[13].i : -1);
+                num_args >= 14 ? args[11].i : 255, num_args >= 14 ? args[12].i : 0, num_args >= 14 ? args[13].i : -1,
+                num_args >= 16 && args[14].i != 0, num_args >= 16 ? static_cast<uint32_t>(args[15].i) : 0);
         }
         return true;
     }
@@ -124,6 +186,14 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
             args[0].f, args[1].f, args[2].f, args[3].f,
             static_cast<uint32_t>(args[4].i),
             args[5].i, args[6].f);
+        return true;
+    }
+    if (std::strcmp(name, "native_drawArc") == 0) {
+        JavaCanvasRenderer::getInstance().drawArc(
+            args[0].f, args[1].f, args[2].f, args[3].f,
+            args[4].f, args[5].f, args[6].i != 0,
+            static_cast<uint32_t>(args[7].i),
+            args[8].i, args[9].f);
         return true;
     }
     if (std::strcmp(name, "native_drawLine") == 0) {
@@ -207,6 +277,25 @@ bool Invoke_android_graphics_Canvas(Interpreter* interp, const char* name, const
     return false;
 }
 
+bool Invoke_android_graphics_Paint(Interpreter* /*interp*/, const char* name, const DexValue* args,
+                                   size_t num_args, DexValue* result) {
+    if (std::strcmp(name, "nativeMeasureText") == 0 && num_args >= 3) {
+        *result = DexValue::Float(
+            JavaCanvasRenderer::measureText(GetStringUtf8(args[0]), args[1].f, args[2].i));
+        return true;
+    }
+    if (std::strcmp(name, "nativeGetFontMetrics") == 0 && num_args >= 3) {
+        auto* out = reinterpret_cast<DexArray*>(args[2].l);
+        if (out != nullptr && out->length >= 5) {
+            float metrics[5] = {};
+            JavaCanvasRenderer::getFontMetrics(args[0].f, args[1].i, metrics);
+            std::memcpy(out->Data(), metrics, sizeof(metrics));
+        }
+        return true;
+    }
+    return false;
+}
+
 bool Invoke_android_graphics_BitmapFactory(Interpreter* interp, const char* name,
                                            const DexValue* args, size_t num_args,
                                            DexValue* result) {
@@ -231,6 +320,7 @@ bool Invoke_android_graphics_BitmapFactory(Interpreter* interp, const char* name
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(dataArr->Data()) + offset;
 
 #if defined(__APPLE__)
+        ScopedLibCoreAutoreleasePool pool;
         CFDataRef cfData = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, length, kCFAllocatorNull);
         if (!cfData) {
             result->l = nullptr;
@@ -317,7 +407,11 @@ bool Invoke_android_graphics_BitmapFactory(Interpreter* interp, const char* name
             return true;
         }
 
-        DexArray* pixelsArr = interp->linker()->AllocArray(intArrKlass, static_cast<int32_t>(totalPixels));
+        // The new pixel array is held while the lock is released; the input and output
+        // arrays are arguments, reachable from the caller's frame.
+        GcHandleScope handles;
+        DexArray* pixelsArr =
+            handles.Hold(interp->linker()->AllocArray(intArrKlass, static_cast<int32_t>(totalPixels)));
         if (!pixelsArr) {
             CGImageRelease(image);
             CFRelease(imageSource);
@@ -328,20 +422,23 @@ bool Invoke_android_graphics_BitmapFactory(Interpreter* interp, const char* name
         }
 
         uint32_t* pixels = reinterpret_cast<uint32_t*>(pixelsArr->Data());
-        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(
-            pixels, width, height, 8, width * 4, colorSpace,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        {
+            VmLockSafeRelease unlocked;
+            CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                pixels, width, height, 8, width * 4, colorSpace,
+                kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
 
-        if (ctx) {
-            CGContextSetBlendMode(ctx, kCGBlendModeCopy);
-            CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), image);
-            CGContextRelease(ctx);
+            if (ctx) {
+                CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+                CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), image);
+                CGContextRelease(ctx);
+            }
+            CGColorSpaceRelease(colorSpace);
+            CGImageRelease(image);
+            CFRelease(imageSource);
+            CFRelease(cfData);
         }
-        CGColorSpaceRelease(colorSpace);
-        CGImageRelease(image);
-        CFRelease(imageSource);
-        CFRelease(cfData);
 
         result->l = pixelsArr;
         return true;
@@ -392,6 +489,12 @@ bool Invoke_android_app_ActivityThread(Interpreter* /*interp*/, const char* name
     }
     if (std::strcmp(name, "kudroid_note_java_paused") == 0) {
         kudroid_note_java_paused();
+        return true;
+    }
+    if (std::strcmp(name, "nativeSetHardwareSurfacesVisible") == 0) {
+        if (num_args < 1) return false;
+        VmLockRelease unlocked;
+        kudroid_gpu_set_hardware_surfaces_visible(args[0].i != 0);
         return true;
     }
     return false;

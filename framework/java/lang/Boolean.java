@@ -1,6 +1,6 @@
 package java.lang;
 
-public final class Boolean implements Comparable<Boolean> {
+public final class Boolean implements Comparable<Boolean>, java.io.Serializable {
 
     public static final Boolean TRUE = new Boolean(true);
     public static final Boolean FALSE = new Boolean(false);
@@ -46,6 +46,10 @@ public final class Boolean implements Comparable<Boolean> {
 
     public String toString() {
         return toString(value);
+    }
+
+    public static int hashCode(boolean value) {
+        return value ? 1231 : 1237;
     }
 
     public static int compare(boolean a, boolean b) {

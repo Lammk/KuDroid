@@ -36,12 +36,52 @@ public final class Parcel {
         return mReadPos;
     }
 
+    public int dataAvail() {
+        int rem = mItems.size() - mReadPos;
+        return rem > 0 ? rem : 0;
+    }
+
     public void setDataPosition(int pos) {
         mReadPos = (pos < 0) ? 0 : pos;
     }
 
+    public void writeInterfaceToken(String interfaceName) {
+        writeItem(interfaceName);
+    }
+
+    public void enforceInterface(String interfaceName) {
+        Object o = next();
+        if (interfaceName != null && o != null && !interfaceName.equals(o)) {
+            throw new SecurityException("Binder invocation to an incorrect interface: " + o);
+        }
+    }
+
+    public void writeNoException() {
+        writeInt(0);
+    }
+
+    public void readException() {
+        int code = readInt();
+        if (code != 0) {
+            String msg = readString();
+            throw new RuntimeException(msg != null ? msg : ("Remote exception code " + code));
+        }
+    }
+
+    private void writeItem(Object value) {
+        if (mReadPos < mItems.size()) {
+            mItems.set(mReadPos, value);
+        } else {
+            while (mItems.size() < mReadPos) {
+                mItems.add(null);
+            }
+            mItems.add(value);
+        }
+        mReadPos++;
+    }
+
     public void writeInt(int value) {
-        mItems.add(Integer.valueOf(value));
+        writeItem(Integer.valueOf(value));
     }
 
     public int readInt() {
@@ -50,7 +90,7 @@ public final class Parcel {
     }
 
     public void writeLong(long value) {
-        mItems.add(Long.valueOf(value));
+        writeItem(Long.valueOf(value));
     }
 
     public long readLong() {
@@ -59,7 +99,7 @@ public final class Parcel {
     }
 
     public void writeFloat(float value) {
-        mItems.add(Float.valueOf(value));
+        writeItem(Float.valueOf(value));
     }
 
     public float readFloat() {
@@ -68,7 +108,7 @@ public final class Parcel {
     }
 
     public void writeDouble(double value) {
-        mItems.add(Double.valueOf(value));
+        writeItem(Double.valueOf(value));
     }
 
     public double readDouble() {
@@ -77,7 +117,7 @@ public final class Parcel {
     }
 
     public void writeString(String value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public String readString() {
@@ -86,7 +126,7 @@ public final class Parcel {
     }
 
     public void writeByte(byte value) {
-        mItems.add(Byte.valueOf(value));
+        writeItem(Byte.valueOf(value));
     }
 
     public byte readByte() {
@@ -95,7 +135,7 @@ public final class Parcel {
     }
 
     public void writeByteArray(byte[] value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public byte[] readByteArray() {
@@ -104,7 +144,7 @@ public final class Parcel {
     }
 
     public void writeIntArray(int[] value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public int[] readIntArray() {
@@ -113,7 +153,7 @@ public final class Parcel {
     }
 
     public void writeStringArray(String[] value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public String[] readStringArray() {
@@ -122,7 +162,7 @@ public final class Parcel {
     }
 
     public void writeValue(Object value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public Object readValue(ClassLoader loader) {
@@ -131,15 +171,15 @@ public final class Parcel {
 
     public void writeParcelable(Parcelable value, int flags) {
         if (value == null) {
-            mItems.add(null);
+            writeItem(null);
             return;
         }
-        mItems.add(value.getClass().getName());
+        writeItem(value.getClass().getName());
         value.writeToParcel(this, flags);
     }
 
     public void writeBundle(Bundle value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public Bundle readBundle() {
@@ -148,7 +188,7 @@ public final class Parcel {
     }
 
     public void writeBooleanArray(boolean[] value) {
-        mItems.add(value);
+        writeItem(value);
     }
 
     public boolean[] readBooleanArray() {
@@ -157,13 +197,70 @@ public final class Parcel {
     }
 
     public void writeStrongBinder(IBinder value) {
-        mItems.add(value);
+        writeItem(value);
+    }
+
+    public void writeStrongInterface(IInterface value) {
+        writeStrongBinder(value == null ? null : value.asBinder());
     }
 
     public IBinder readStrongBinder() {
         Object o = next();
         return (o instanceof IBinder) ? (IBinder) o : null;
     }
+
+    public void readByteArray(byte[] val) {
+        byte[] ba = readByteArray();
+        if (ba != null && val != null) {
+            if (ba.length != val.length) {
+                throw new RuntimeException("bad array lengths");
+            }
+            System.arraycopy(ba, 0, val, 0, ba.length);
+        }
+    }
+
+    public <T extends Parcelable> void writeTypedObject(T val, int parcelableFlags) {
+        if (val != null) {
+            writeInt(1);
+            val.writeToParcel(this, parcelableFlags);
+        } else {
+            writeInt(0);
+        }
+    }
+
+    public <T> T readTypedObject(Parcelable.Creator<T> c) {
+        if (readInt() != 0) {
+            return c.createFromParcel(this);
+        }
+        return null;
+    }
+
+    public <T extends Parcelable> void writeTypedArray(T[] val, int parcelableFlags) {
+        if (val == null) {
+            writeInt(-1);
+            return;
+        }
+        writeInt(val.length);
+        for (int i = 0; i < val.length; i++) {
+            writeTypedObject(val[i], parcelableFlags);
+        }
+    }
+
+    public <T> T[] createTypedArray(Parcelable.Creator<T> c) {
+        int n = readInt();
+        if (n < 0) return null;
+        T[] arr = c.newArray(n);
+        for (int i = 0; i < n; i++) {
+            arr[i] = readTypedObject(c);
+        }
+        return arr;
+    }
+
+    public byte[] marshall() {
+        return new byte[0];
+    }
+
+    public void unmarshall(byte[] data, int offset, int length) {}
 
     private Object next() {
         if (mReadPos < 0 || mReadPos >= mItems.size()) return null;
@@ -195,7 +292,7 @@ public final class Parcel {
     }
 
     public void writeSerializable(java.io.Serializable s) {
-        mItems.add(s);
+        writeItem(s);
     }
 
     public java.io.Serializable readSerializable() {

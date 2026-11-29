@@ -158,6 +158,25 @@ static void track_apk_stream(FILE* f) {
 }
 
 
+static void untrack_apk_stream(FILE* f) {
+    if (f == nullptr) return;
+    std::lock_guard<std::mutex> lock(g_apkStreamsMtx);
+    for (int i = 0; i < kTrackedStreams; ++i) {
+        if (g_apkStreams[i].load(std::memory_order_relaxed) ==
+            reinterpret_cast<uintptr_t>(f)) {
+            std::lock_guard<std::mutex> slock(g_apkStreamMtx[i]);
+            g_apkStreamFd[i].store(-1, std::memory_order_relaxed);
+            g_apkStreamSize[i].store(0, std::memory_order_relaxed);
+            g_apkStreamPos[i].store(0, std::memory_order_relaxed);
+            g_apkStreamEof[i].store(0, std::memory_order_relaxed);
+            g_apkStreamErr[i].store(0, std::memory_order_relaxed);
+            g_apkStreams[i].store(0, std::memory_order_release);
+            break;
+        }
+    }
+}
+
+
 // The slot still holds this FILE*: fclose can release a slot while a reader is
 // inside the syscall, and a slot that has since been reused must not absorb the
 // dead stream's read.
@@ -474,8 +493,8 @@ namespace {
 // lock: sorting under it stalled every reader each 5MB.
 void fread_vol_report_locked() {
     using Entry = std::pair<std::string, std::pair<uint64_t, uint64_t>>;
-    std::vector<Entry> top(g_freadVol.begin(), g_freadVol.end());
-    std::string total = std::to_string(g_freadVolTotal.load(std::memory_order_relaxed)) + "B";
+    std::vector<Entry> top;
+    std::string total;
     {
         std::lock_guard<std::mutex> lock(g_freadVolMtx);
         top.assign(g_freadVol.begin(), g_freadVol.end());

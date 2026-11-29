@@ -16,13 +16,16 @@
 
 #include "kudroid/abi/BlockingWaitRegistry.h"
 #include "kudroid/kuart/DexObject.h"
+#include "kudroid/kuart/GcThreads.h"
 
 namespace kudroid {
 namespace kuart {
 
 namespace {
 
-// Recursive ownership with FIFO handoff to one waiting thread.
+thread_local bool t_is_ui_thread = false;
+
+// Recursive ownership with UI-prioritized FIFO handoff to waiting threads.
 class FairRecursiveMutex {
 public:
     void lock() {
@@ -38,11 +41,24 @@ public:
             return;
         }
         Waiter waiter;
-        waiters_.push_back(&waiter);
+        waiter.is_ui = t_is_ui_thread;
+        if (waiter.is_ui) {
+            auto pos = waiters_.begin();
+            while (pos != waiters_.end() && (*pos)->is_ui) ++pos;
+            waiters_.insert(pos, &waiter);
+            ui_waiters_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            waiters_.push_back(&waiter);
+        }
+        waiter_count_.fetch_add(1, std::memory_order_relaxed);
         waiter.cv.wait(lock, [this, &waiter] {
             return count_ == 0 && !waiters_.empty() && waiters_.front() == &waiter;
         });
         waiters_.pop_front();
+        waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+        if (waiter.is_ui) {
+            ui_waiters_.fetch_sub(1, std::memory_order_relaxed);
+        }
         owner_ = self;
         count_ = 1;
     }
@@ -56,12 +72,27 @@ public:
         }
     }
 
+    bool has_waiters() const {
+        return waiter_count_.load(std::memory_order_relaxed) != 0;
+    }
+
+    bool has_ui_waiter() const {
+        return ui_waiters_.load(std::memory_order_relaxed) != 0;
+    }
+
+    const void* waiters_word() const { return &waiter_count_; }
+
 private:
     std::mutex m_;
-    struct Waiter { std::condition_variable cv; };
+    struct Waiter {
+        std::condition_variable cv;
+        bool is_ui = false;
+    };
     std::thread::id owner_{};
     int count_ = 0;
     std::deque<Waiter*> waiters_;
+    std::atomic<uint32_t> waiter_count_{0};
+    std::atomic<uint32_t> ui_waiters_{0};
 };
 
 FairRecursiveMutex g_vm_lock;
@@ -134,6 +165,8 @@ VmLockGuard::~VmLockGuard() {
 }
 
 VmLockRelease::VmLockRelease() : depth_(t_vm_lock_depth) {
+    // A collection waits while this thread may hold raw object pointers unlocked.
+    if (depth_ > 0) GcThreads::BeginUnsafeRelease();
     // Reset depth while released so re-entry retakes the lock.
     t_vm_lock_depth = 0;
     for (int i = 0; i < depth_; ++i) g_vm_lock.unlock();
@@ -142,9 +175,44 @@ VmLockRelease::VmLockRelease() : depth_(t_vm_lock_depth) {
 VmLockRelease::~VmLockRelease() {
     for (int i = 0; i < depth_; ++i) g_vm_lock.lock();
     t_vm_lock_depth = depth_;
+    if (depth_ > 0) GcThreads::EndUnsafeRelease();
+}
+
+VmLockSafeRelease::VmLockSafeRelease()
+    : depth_(t_vm_lock_depth), saved_libcore_depth_(LibCoreDepth()) {
+    if (depth_ > 0) RestoreLibCoreDepth(0);
+    t_vm_lock_depth = 0;
+    for (int i = 0; i < depth_; ++i) g_vm_lock.unlock();
+}
+
+VmLockSafeRelease::~VmLockSafeRelease() {
+    for (int i = 0; i < depth_; ++i) g_vm_lock.lock();
+    t_vm_lock_depth = depth_;
+    if (depth_ > 0) RestoreLibCoreDepth(saved_libcore_depth_);
 }
 
 int VmLockDepth() { return t_vm_lock_depth; }
+
+void SetVmLockUiThread() { t_is_ui_thread = true; }
+
+bool IsVmLockUiThread() { return t_is_ui_thread; }
+
+const void* VmLockWaitersWord() { return g_vm_lock.waiters_word(); }
+
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "waiter count must be one word");
+
+bool VmLockShouldYield() {
+    if (t_vm_lock_depth != 1) return false;
+    return g_vm_lock.has_waiters();
+}
+
+void VmLockYield() {
+    if (t_vm_lock_depth != 1 || !g_vm_lock.has_waiters()) return;
+    t_vm_lock_depth = 0;
+    g_vm_lock.unlock();
+    g_vm_lock.lock();
+    t_vm_lock_depth = 1;
+}
 
 void VmLockUnwindTo(int depth) {
     if (depth < 0) depth = 0;
@@ -192,7 +260,7 @@ void Enter(DexObject* obj) {
     // Contended: owner releases it only by running bytecode.
     // Tracked since parked waits here are otherwise invisible.
     {
-        VmLockRelease unlocked;
+        VmLockSafeRelease unlocked;
         const BlockingWaitScope tracked(WaitKind::kJavaMonitor, obj, guest_return_address(6));
         std::unique_lock<std::mutex> lock(g_monitor_mutex);
         blocking_wait_note_owner(os_tid_for(obj->lock_owner_tid));
@@ -216,6 +284,17 @@ bool Exit(DexObject* obj) {
         if (state != g_monitor_states.end()) state->second->entry_cv.notify_one();
     }
     return true;
+}
+
+void VisitRoots(void (*visit)(DexObject*, void*), void* context) {
+    std::lock_guard<std::mutex> lock(g_monitor_mutex);
+    for (const auto& entry : g_monitor_states) {
+        visit(entry.first, context);
+        if (entry.second == nullptr) continue;
+        for (const WaitTicket* ticket : entry.second->waits) {
+            if (ticket != nullptr) visit(ticket->thread, context);
+        }
+    }
 }
 
 bool IsOwned(DexObject* obj) {
@@ -248,7 +327,7 @@ bool Wait(DexObject* obj, int64_t millis, int32_t nanos, DexObject* thread) {
     }
 
     {
-        VmLockRelease unlocked;
+        VmLockSafeRelease unlocked;
         // Parked wait with timeout as stall budget; kJavaWait, not kJavaMonitor.
         const BlockingWaitScope tracked(WaitKind::kJavaWait, obj, guest_return_address(6));
         if (millis > 0 || nanos > 0) {

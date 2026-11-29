@@ -139,6 +139,9 @@ public:
     // Release a region returned by Allocate().
     static void Free(const Region& region);
 
+    // Unmap the lazy writable alias of a prepared executable slice once writes are done.
+    static void ReleaseWriteView(Region& region);
+
     // Make [code, code+size) in `region` executable and flush the instruction
     // cache. Under kDualMap this is a no-op on the mappings themselves (both
     // views were established at allocation) plus the icache flush. Returns

@@ -19,14 +19,20 @@ public class Typeface {
 
     private final String mFamily;
     private final int mStyle;
+    private final int mWeight;
 
     private Typeface(String family) {
-        this(family, NORMAL);
+        this(family, NORMAL, 400);
     }
 
     private Typeface(String family, int style) {
+        this(family, style, (style & BOLD) != 0 ? 700 : 400);
+    }
+
+    private Typeface(String family, int style, int weight) {
         mFamily = family;
         mStyle = style;
+        mWeight = Math.max(1, Math.min(1000, weight));
     }
 
     public static Typeface create(String familyName, int style) {
@@ -35,6 +41,16 @@ public class Typeface {
 
     public static Typeface create(Typeface family, int style) {
         return new Typeface(family != null ? family.getFamily() : "sans-serif", style);
+    }
+
+    public static Typeface create(Typeface family, int weight, boolean italic) {
+        int clamped = Math.max(1, Math.min(1000, weight));
+        int style = (clamped >= 600 ? BOLD : NORMAL) | (italic ? ITALIC : NORMAL);
+        return new Typeface(family != null ? family.getFamily() : "sans-serif", style, clamped);
+    }
+
+    public int getWeight() {
+        return mWeight;
     }
 
     public static Typeface defaultFromStyle(int style) {

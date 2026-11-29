@@ -218,9 +218,25 @@ public final class Configuration implements Parcelable, Comparable<Configuration
     public android.os.LocaleList getLocales() { return locale == null ? new android.os.LocaleList() : new android.os.LocaleList(locale); }
     /** Pre-24 spelling, kept for old callers. */
     public Locale getLocale() { return locale; }
-    public void setLocale(Locale l) { if (l != null) locale = l; }
+    public void setLocale(Locale l) { if (l != null) { locale = l; setLayoutDirection(l); } }
     public void setLocales(android.os.LocaleList list) {
-        if (list != null && !list.isEmpty() && list.get(0) != null) locale = list.get(0);
+        if (list != null && !list.isEmpty() && list.get(0) != null) {
+            locale = list.get(0);
+            setLayoutDirection(locale);
+        }
+    }
+
+    public int getLayoutDirection() {
+        return (screenLayout & SCREENLAYOUT_LAYOUTDIR_MASK) == SCREENLAYOUT_LAYOUTDIR_RTL
+                ? android.view.View.LAYOUT_DIRECTION_RTL
+                : android.view.View.LAYOUT_DIRECTION_LTR;
+    }
+
+    public void setLayoutDirection(Locale loc) {
+        final int dir = android.text.TextUtils.getLayoutDirectionFromLocale(loc)
+                == android.view.View.LAYOUT_DIRECTION_RTL
+                ? SCREENLAYOUT_LAYOUTDIR_RTL : SCREENLAYOUT_LAYOUTDIR_LTR;
+        screenLayout = (screenLayout & ~SCREENLAYOUT_LAYOUTDIR_MASK) | dir;
     }
     public boolean isScreenRound() { return false; }
     public boolean isScreenHdr() { return (colorMode & COLOR_MODE_HDR_MASK) == COLOR_MODE_HDR_YES; }

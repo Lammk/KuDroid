@@ -1,5 +1,5 @@
-// Bump-pointer allocator for DEX objects/metadata (no GC; kept until app exit).
-// Java runs only briefly, so the retained memory stays bounded.
+// Bump-pointer arena for class metadata, descriptors and signatures; kept until exit.
+// Java objects live in ObjectSpace.
 #ifndef KUDROID_KUART_DEXHEAP_H
 #define KUDROID_KUART_DEXHEAP_H
 
@@ -40,6 +40,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return blocks_.size();
     }
+
+    // Bytes held by every live heap in this process, readable from any thread.
+    static size_t ProcessBytes();
 
 private:
     static constexpr size_t kBlockSize = 1 << 20;  // 1MB

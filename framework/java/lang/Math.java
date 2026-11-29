@@ -64,6 +64,52 @@ public final class Math {
         return a > 0 ? 1.0 : (a < 0 ? -1.0 : a);
     }
 
+    /** Zero and NaN are returned unchanged, keeping the sign of zero. */
+    public static float signum(float a) {
+        return a > 0 ? 1.0f : (a < 0 ? -1.0f : a);
+    }
+
+    /** Unbiased binary exponent; MAX_EXPONENT + 1 for NaN or infinity, MIN_EXPONENT - 1 for zero or subnormal. */
+    public static int getExponent(double d) {
+        return (int) (((Double.doubleToRawLongBits(d) & 0x7FF0000000000000L) >> 52) - 1023);
+    }
+
+    public static int getExponent(float f) {
+        return ((Float.floatToRawIntBits(f) & 0x7F800000) >> 23) - 127;
+    }
+
+    /** Distance from |d| to the next larger double in magnitude. */
+    public static double ulp(double d) {
+        final int exp = getExponent(d);
+        if (exp == 1024) return Math.abs(d);
+        if (exp == -1023) return Double.MIN_VALUE;
+        if (exp >= -1022 + 52) return Double.longBitsToDouble(((long) (exp - 52 + 1023)) << 52);
+        // The ulp of a small normal value is subnormal.
+        return Double.longBitsToDouble(1L << (exp + 1022));
+    }
+
+    public static float ulp(float f) {
+        final int exp = getExponent(f);
+        if (exp == 128) return Math.abs(f);
+        if (exp == -127) return Float.MIN_VALUE;
+        if (exp >= -126 + 23) return Float.intBitsToFloat((exp - 23 + 127) << 23);
+        return Float.intBitsToFloat(1 << (exp + 126));
+    }
+
+    public static double nextUp(double d) {
+        if (Double.isNaN(d) || d == Double.POSITIVE_INFINITY) return d;
+        if (d == 0.0) return Double.MIN_VALUE;
+        final long bits = Double.doubleToRawLongBits(d);
+        return Double.longBitsToDouble(bits + (d > 0 ? 1 : -1));
+    }
+
+    public static double nextDown(double d) {
+        if (Double.isNaN(d) || d == Double.NEGATIVE_INFINITY) return d;
+        if (d == 0.0) return -Double.MIN_VALUE;
+        final long bits = Double.doubleToRawLongBits(d);
+        return Double.longBitsToDouble(bits + (d > 0 ? -1 : 1));
+    }
+
     public static int round(float a) {
         return (int) floor(a + 0.5f);
     }
@@ -104,12 +150,48 @@ public final class Math {
         return r;
     }
 
+    public static long addExact(long a, long b) {
+        long r = a + b;
+        if (((a ^ r) & (b ^ r)) < 0) {
+            throw new ArithmeticException("long overflow");
+        }
+        return r;
+    }
+
+    public static int subtractExact(int a, int b) {
+        int r = a - b;
+        if (((a ^ b) & (a ^ r)) < 0) {
+            throw new ArithmeticException("integer overflow");
+        }
+        return r;
+    }
+
+    public static long subtractExact(long a, long b) {
+        long r = a - b;
+        if (((a ^ b) & (a ^ r)) < 0) {
+            throw new ArithmeticException("long overflow");
+        }
+        return r;
+    }
+
     public static int multiplyExact(int a, int b) {
         long r = (long) a * (long) b;
         if ((int) r != r) {
             throw new ArithmeticException("integer overflow");
         }
         return (int) r;
+    }
+
+    public static long multiplyExact(long a, long b) {
+        long r = a * b;
+        long ax = abs(a);
+        long ay = abs(b);
+        if (((ax | ay) >>> 31 != 0)) {
+            if (((b != 0) && (r / b != a)) || (a == Long.MIN_VALUE && b == -1L)) {
+                throw new ArithmeticException("long overflow");
+            }
+        }
+        return r;
     }
 
     public static int toIntExact(long value) {
@@ -156,6 +238,22 @@ public final class Math {
     public static native double log(double a);
 
     public static native double log10(double a);
+
+    public static native double log1p(double x);
+
+    public static native double expm1(double x);
+
+    public static double copySign(double magnitude, double sign) {
+        long magBits = Double.doubleToRawLongBits(magnitude) & 0x7FFFFFFFFFFFFFFFL;
+        long signBit = Double.doubleToRawLongBits(sign) & 0x8000000000000000L;
+        return Double.longBitsToDouble(magBits | signBit);
+    }
+
+    public static float copySign(float magnitude, float sign) {
+        int magBits = Float.floatToRawIntBits(magnitude) & 0x7FFFFFFF;
+        int signBit = Float.floatToRawIntBits(sign) & 0x80000000;
+        return Float.intBitsToFloat(magBits | signBit);
+    }
 
     public static native double sqrt(double a);
 

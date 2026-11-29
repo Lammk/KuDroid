@@ -17,22 +17,41 @@ public class LruCache<K, V> {
         if (key == null) return null;
         return map.get(key);
     }
-    public final synchronized V put(K key, V value) {
+    public final V put(K key, V value) {
         if (key == null || value == null) return null;
-        V previous = map.put(key, value);
-        size += sizeOf(key, value);
+        V previous;
+        synchronized (this) {
+            size += sizeOf(key, value);
+            previous = map.put(key, value);
+            if (previous != null) {
+                size -= sizeOf(key, previous);
+            }
+        }
+        if (previous != null) {
+            entryRemoved(false, key, previous, value);
+        }
         trimToSize(maxSize);
         return previous;
     }
     public void trimToSize(int maxSize) {
-        while (size > maxSize && !map.isEmpty()) {
-            Map.Entry<K, V> toEvict = map.entrySet().iterator().next();
-            K key = toEvict.getKey();
-            V value = toEvict.getValue();
-            map.remove(key);
-            size -= sizeOf(key, value);
+        while (true) {
+            K key;
+            V value;
+            synchronized (this) {
+                if (size <= maxSize || map.isEmpty()) {
+                    break;
+                }
+                Map.Entry<K, V> toEvict = map.entrySet().iterator().next();
+                key = toEvict.getKey();
+                value = toEvict.getValue();
+                map.remove(key);
+                size -= sizeOf(key, value);
+            }
             entryRemoved(true, key, value, null);
         }
+    }
+    public final void evictAll() {
+        trimToSize(-1);
     }
     public final synchronized V remove(K key) {
         if (key == null) return null;

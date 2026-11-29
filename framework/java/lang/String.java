@@ -4,7 +4,34 @@ package java.lang;
 
 
 
-public final class String implements CharSequence, Comparable<String> {
+public final class String implements java.io.Serializable, CharSequence, Comparable<String> {
+
+    public static final java.util.Comparator<String> CASE_INSENSITIVE_ORDER =
+            new CaseInsensitiveComparator();
+
+    private static final class CaseInsensitiveComparator
+            implements java.util.Comparator<String>, java.io.Serializable {
+        @Override
+        public int compare(String s1, String s2) {
+            int n1 = s1.length();
+            int n2 = s2.length();
+            int min = Math.min(n1, n2);
+            for (int i = 0; i < min; i++) {
+                char c1 = s1.charAt(i);
+                char c2 = s2.charAt(i);
+                if (c1 != c2) {
+                    c1 = Character.toUpperCase(c1);
+                    c2 = Character.toUpperCase(c2);
+                    if (c1 != c2) {
+                        c1 = Character.toLowerCase(c1);
+                        c2 = Character.toLowerCase(c2);
+                        if (c1 != c2) return c1 - c2;
+                    }
+                }
+            }
+            return n1 - n2;
+        }
+    }
 
     public String() {
         initEmpty();
@@ -159,55 +186,19 @@ public final class String implements CharSequence, Comparable<String> {
         return startsWith(prefix, 0);
     }
 
-    public boolean startsWith(String prefix, int offset) {
-        int n = prefix.length();
-        if (offset < 0 || offset + n > length()) {
-            return false;
-        }
-        for (int i = 0; i < n; i++) {
-            if (charAt(offset + i) != prefix.charAt(i)) {
-                return false;
-            }
-        }
-        return true;
-    }
+    public native boolean startsWith(String prefix, int offset);
 
     public boolean endsWith(String suffix) {
         return startsWith(suffix, length() - suffix.length());
     }
 
-    public boolean equals(Object other) {
-        if (this == other) {
-            return true;
-        }
-        if (!(other instanceof String)) {
-            return false;
-        }
-        String s = (String) other;
-        int n = length();
-        if (n != s.length()) {
-            return false;
-        }
-        for (int i = 0; i < n; i++) {
-            if (charAt(i) != s.charAt(i)) {
-                return false;
-            }
-        }
-        return true;
-    }
+    public native boolean equals(Object other);
 
     public boolean contentEquals(CharSequence cs) {
         return equals(cs.toString());
     }
 
-    public int hashCode() {
-        int h = 0;
-        int n = length();
-        for (int i = 0; i < n; i++) {
-            h = 31 * h + charAt(i);
-        }
-        return h;
-    }
+    public native int hashCode();
 
     public String toString() {
         return this;
@@ -217,11 +208,7 @@ public final class String implements CharSequence, Comparable<String> {
         return substring(start, end);
     }
 
-    public void getChars(int srcBegin, int srcEnd, char[] dst, int dstBegin) {
-        for (int i = srcBegin; i < srcEnd; i++) {
-            dst[dstBegin + i - srcBegin] = charAt(i);
-        }
-    }
+    public native void getChars(int srcBegin, int srcEnd, char[] dst, int dstBegin);
 
     public byte[] getBytes(String charsetName) throws java.io.UnsupportedEncodingException {
         if (charsetName == null) throw new NullPointerException("charsetName");

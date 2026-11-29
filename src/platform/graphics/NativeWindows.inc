@@ -20,7 +20,8 @@ static bool gpu_log_all() {
     }();
     return all;
 }
-static void gpuLog(const char* fmt, ...) {
+static void gpuLogSlow(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void gpuLogSlow(const char* fmt, ...) {
     const int n = g_gpuLogCount.fetch_add(1, std::memory_order_relaxed);
     // Per-call GL chatter past the startup window costs a log-lock round trip on the
     // render thread for nothing; KUDROID_GPU_LOG_ALL keeps it.
@@ -31,6 +32,11 @@ static void gpuLog(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     ::kudroid::log::write(::kudroid::log::kDebug, "KuDroidGPU", "%s", buf);
+}
+template <typename... Args>
+static inline void gpuLog(const char* fmt, Args... args) {
+    if (__builtin_expect(!gpu_log_all() && g_gpuLogCount.load(std::memory_order_relaxed) >= 256, 1)) return;
+    gpuLogSlow(fmt, args...);
 }
 
 #if defined(__APPLE__)
@@ -471,8 +477,10 @@ std::unordered_map<void*, void*> g_renderHosts;
 using RenderLayers = std::unordered_map<void*, void*>;
 RenderLayers g_glLayers;
 RenderLayers g_vulkanLayers;
+std::atomic<bool> g_hardwareSurfacesVisible{true};
 
 bool hardware_owns_layer(void* layer) {
+    if (!g_hardwareSurfacesVisible.load(std::memory_order_acquire)) return false;
     if (s_vulkanLayer && s_vulkanLayer == layer) return true;
     for (const auto& surface : g_surfaceLayers) {
         auto host = g_renderHosts.find(surface.layer);
@@ -656,6 +664,9 @@ static void render_layer_create_on_main(void* hostPtr, void* key, RenderLayers* 
         g_presentationLayers[child] = presentation;
     }
     render_layer_sync_geometry(child, host, g_metalLayerWidth, g_metalLayerHeight, g_metalLayerDensity);
+    if (!g_hardwareSurfacesVisible.load(std::memory_order_acquire)) {
+        setBool(presentation, sel_registerName("setHidden:"), YES);
+    }
     if (presentation != child) setId(presentation, sel_registerName("addSublayer:"), child);
     setId(host, sel_registerName("addSublayer:"), presentation);
     {
@@ -824,6 +835,49 @@ static void kudroid_ensure_vulkan_layer_attached(void* vk_layer) {
     });
 }
 
+extern "C" void kudroid_gpu_set_hardware_surfaces_visible(bool visible) {
+    const bool previous = g_hardwareSurfacesVisible.exchange(visible, std::memory_order_acq_rel);
+    if (previous == visible) return;
+    auto apply = ^{
+        const BOOL hidden = visible ? NO : YES;
+        std::vector<void*> targets;
+        void* hostLayer = g_metalLayer;
+        {
+            std::lock_guard<std::mutex> lock(g_surfaceLayersMtx);
+            for (const auto& entry : g_glLayers) {
+                auto wrap = g_presentationLayers.find(entry.second);
+                targets.push_back(wrap != g_presentationLayers.end() ? wrap->second : entry.second);
+            }
+            for (const auto& entry : g_vulkanLayers) {
+                auto wrap = g_presentationLayers.find(entry.second);
+                targets.push_back(wrap != g_presentationLayers.end() ? wrap->second : entry.second);
+            }
+            if (s_vulkanLayer && s_vulkanLayer != hostLayer) {
+                auto wrap = g_presentationLayers.find(s_vulkanLayer);
+                targets.push_back(wrap != g_presentationLayers.end() ? wrap->second : s_vulkanLayer);
+            }
+        }
+        if (targets.empty()) return;
+        Class clsTxn = objc_getClass("CATransaction");
+        auto voidCall = reinterpret_cast<void (*)(id, SEL)>(objc_msgSend);
+        auto setBool = reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend);
+        if (clsTxn) {
+            voidCall(reinterpret_cast<id>(clsTxn), sel_registerName("begin"));
+            setBool(reinterpret_cast<id>(clsTxn), sel_registerName("setDisableActions:"), YES);
+        }
+        for (void* layer : targets) {
+            setBool(reinterpret_cast<id>(layer), sel_registerName("setHidden:"), hidden);
+        }
+        if (visible && hostLayer) {
+            reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(
+                reinterpret_cast<id>(hostLayer), sel_registerName("setContents:"), nullptr);
+        }
+        if (clsTxn) voidCall(reinterpret_cast<id>(clsTxn), sel_registerName("commit"));
+    };
+    if (pthread_main_np()) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
 extern "C" void kudroid_gpu_attach_vulkan_layer(void* hostLayer) {
     if (hostLayer == nullptr) return;
     void* layer;
@@ -865,7 +919,10 @@ extern "C" void kudroid_blit_canvas_to_layer(void* layer, const void* bits, int 
         snapshot, snapshot, byteCount, [](void* info, const void*, size_t) {
             std::free(info);
         });
-    if (!provider) return;
+    if (!provider) {
+        std::free(snapshot);
+        return;
+    }
 
     CGImageRef image = CGImageCreate(
         width, height, 8, 32, width * 4,
@@ -922,6 +979,9 @@ extern "C" void kudroid_gpu_sync_gl_layers(void* host, int w, int h, float densi
     (void)host; (void)w; (void)h; (void)density;
 }
 static void kudroid_ensure_vulkan_layer_attached(void* vk_layer) { (void)vk_layer; }
+extern "C" void kudroid_gpu_set_hardware_surfaces_visible(bool visible) {
+    g_hardwareSurfacesVisible.store(visible, std::memory_order_release);
+}
 extern "C" void kudroid_gpu_attach_vulkan_layer(void* hostLayer) { (void)hostLayer; }
 extern "C" void kudroid_blit_canvas_to_layer(void* layer, const void* bits, int width, int height) {
     (void)layer; (void)bits; (void)width; (void)height;
@@ -930,20 +990,23 @@ extern "C" void kudroid_blit_canvas_to_layer(void* layer, const void* bits, int 
 
 extern "C" int bionic_ANativeWindow_unlockAndPost(void* window) {
     (void)window;
-    // Copy the triple under the mutex; blit snapshots the bytes synchronously,
-    // so the lock is not held across the main-thread dispatch.
-    void* bits = nullptr;
+    // Snapshot canvas pixels while holding s_canvasMtx so a concurrent lock()
+    // cannot realloc or free s_canvasBits underneath the memcpy.
+    std::vector<uint8_t> copy;
     int w = 0, h = 0;
     {
         std::lock_guard<std::mutex> lock(s_canvasMtx);
-        bits = s_canvasBits;
+        if (!s_canvasBits || s_canvasWidth <= 0 || s_canvasHeight <= 0) return 0;
         w = s_canvasWidth;
         h = s_canvasHeight;
+        const size_t byteCount = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        if (byteCount > s_canvasBitsSize) return 0;
+        copy.resize(byteCount);
+        std::memcpy(copy.data(), s_canvasBits, byteCount);
     }
-    if (!bits || w <= 0 || h <= 0) return 0;
 #if defined(__APPLE__)
     if (g_metalLayer) {
-        kudroid_blit_canvas_to_layer(g_metalLayer, bits, w, h);
+        kudroid_blit_canvas_to_layer(g_metalLayer, copy.data(), w, h);
     }
 #endif
     return 0;

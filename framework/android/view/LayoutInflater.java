@@ -46,7 +46,7 @@ public class LayoutInflater {
 
     // Prefixes tried, in order, for a view tag written without a package.
     private static final String[] CLASS_PREFIX_LIST = {
-        "android.widget.", "android.webkit.", "android.app.", "android.view."
+        "android.widget.", "android.view.", "android.webkit.", "android.app."
     };
 
     private static final Class<?>[] CONSTRUCTOR_SIGNATURE = new Class<?>[] {

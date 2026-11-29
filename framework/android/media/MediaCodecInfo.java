@@ -185,10 +185,78 @@ public final class MediaCodecInfo {
         public Range<Integer> getSupportedWidths() { return new Range<Integer>(Integer.valueOf(16), Integer.valueOf(8192)); }
         public Range<Integer> getSupportedHeights() { return new Range<Integer>(Integer.valueOf(16), Integer.valueOf(8192)); }
         public Range<Integer> getSupportedFrameRates() { return new Range<Integer>(Integer.valueOf(1), Integer.valueOf(240)); }
+        public Range<Double> getAchievableFrameRatesFor(int width, int height) {
+            return new Range<Double>(Double.valueOf(1.0), Double.valueOf(60.0));
+        }
         public int getWidthAlignment() { return 2; }
         public int getHeightAlignment() { return 2; }
         public boolean isSizeSupported(int width, int height) { return width > 0 && height > 0 && width <= 8192 && height <= 8192; }
         public boolean areSizeAndRateSupported(int width, int height, double frameRate) { return isSizeSupported(width, height) && frameRate <= 240.0; }
+        public java.util.List<PerformancePoint> getSupportedPerformancePoints() {
+            return java.util.Collections.singletonList(PerformancePoint.UHD_60);
+        }
+
+        public static final class PerformancePoint {
+            public static final PerformancePoint SD_24 = new PerformancePoint(720, 480, 24);
+            public static final PerformancePoint SD_25 = new PerformancePoint(720, 576, 25);
+            public static final PerformancePoint SD_30 = new PerformancePoint(720, 480, 30);
+            public static final PerformancePoint SD_48 = new PerformancePoint(720, 480, 48);
+            public static final PerformancePoint SD_50 = new PerformancePoint(720, 576, 50);
+            public static final PerformancePoint SD_60 = new PerformancePoint(720, 480, 60);
+            public static final PerformancePoint HD_24 = new PerformancePoint(1280, 720, 24);
+            public static final PerformancePoint HD_25 = new PerformancePoint(1280, 720, 25);
+            public static final PerformancePoint HD_30 = new PerformancePoint(1280, 720, 30);
+            public static final PerformancePoint HD_50 = new PerformancePoint(1280, 720, 50);
+            public static final PerformancePoint HD_60 = new PerformancePoint(1280, 720, 60);
+            public static final PerformancePoint FHD_24 = new PerformancePoint(1920, 1080, 24);
+            public static final PerformancePoint FHD_25 = new PerformancePoint(1920, 1080, 25);
+            public static final PerformancePoint FHD_30 = new PerformancePoint(1920, 1080, 30);
+            public static final PerformancePoint FHD_50 = new PerformancePoint(1920, 1080, 50);
+            public static final PerformancePoint FHD_60 = new PerformancePoint(1920, 1080, 60);
+            public static final PerformancePoint UHD_24 = new PerformancePoint(3840, 2160, 24);
+            public static final PerformancePoint UHD_25 = new PerformancePoint(3840, 2160, 25);
+            public static final PerformancePoint UHD_30 = new PerformancePoint(3840, 2160, 30);
+            public static final PerformancePoint UHD_50 = new PerformancePoint(3840, 2160, 50);
+            public static final PerformancePoint UHD_60 = new PerformancePoint(3840, 2160, 60);
+
+            private final int mWidth;
+            private final int mHeight;
+            private final int mMaxFrameRate;
+
+            public PerformancePoint(int width, int height, int frameRate) {
+                mWidth = width;
+                mHeight = height;
+                mMaxFrameRate = frameRate;
+            }
+
+            public boolean covers(PerformancePoint other) {
+                if (other == null) return false;
+                return mWidth >= other.mWidth && mHeight >= other.mHeight
+                        && mMaxFrameRate >= other.mMaxFrameRate;
+            }
+
+            public boolean covers(MediaFormat format) {
+                if (format == null) return false;
+                int w = format.getInteger(MediaFormat.KEY_WIDTH, 0);
+                int h = format.getInteger(MediaFormat.KEY_HEIGHT, 0);
+                int fps = format.getInteger(MediaFormat.KEY_FRAME_RATE, 0);
+                return mWidth >= w && mHeight >= h && mMaxFrameRate >= fps;
+            }
+
+            @Override
+            public boolean equals(Object o) {
+                if (this == o) return true;
+                if (!(o instanceof PerformancePoint)) return false;
+                PerformancePoint that = (PerformancePoint) o;
+                return mWidth == that.mWidth && mHeight == that.mHeight
+                        && mMaxFrameRate == that.mMaxFrameRate;
+            }
+
+            @Override
+            public int hashCode() {
+                return (mWidth * 31 + mHeight) * 31 + mMaxFrameRate;
+            }
+        }
     }
 
     public static final class AudioCapabilities {

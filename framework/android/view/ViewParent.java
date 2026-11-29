@@ -91,4 +91,10 @@ public interface ViewParent {
     boolean onNestedPreFling(View target, float velocityX, float velocityY);
 
     boolean onNestedPrePerformAccessibilityAction(View target, int action, android.os.Bundle arguments);
+
+    default void onDescendantInvalidated(View child, View target) {
+        if (getParent() != null) {
+            getParent().onDescendantInvalidated(child, target);
+        }
+    }
 }

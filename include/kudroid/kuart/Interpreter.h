@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -40,13 +41,10 @@ public:
     DexClassLinker* linker() const { return linker_; }
 
     // Pending exception management.
-    bool HasPendingException() const { return pending_exception_ != nullptr; }
-    DexObject* pending_exception() const { return pending_exception_; }
-    void ClearPendingException() {
-        pending_exception_ = nullptr;
-        pending_exception_trace_.clear();
-    }
-    void SetPendingException(DexObject* ex) { pending_exception_ = ex; }
+    bool HasPendingException() const;
+    DexObject* pending_exception() const;
+    void ClearPendingException();
+    void SetPendingException(DexObject* ex);
 
     // Java stack traces for Throwable.
     //
@@ -63,12 +61,20 @@ public:
     // Drop the backtrace caches; their keys are pointers into a heap that is going away.
     static void ClearBacktraceCaches();
 
+    // References held by a thread's interpreter state (published as
+    // GcThreadState::interpreter_tls): pending exception and, for every published frame,
+    // its registers, result and caught exception. Registers are untyped, so every slot is
+    // offered and the caller decides which values are objects.
+    static void VisitThreadRoots(const void* interpreter_tls, const std::function<void(DexObject*)>& visit);
+    // Backtrace arrays and their materialised element arrays.
+    static void VisitBacktraceRoots(const std::function<void(DexObject*)>& visit);
+
     // Stack trace captured when the in-flight exception was thrown. Empty when the
     // exception came from native code (JNI Throw) rather than from bytecode.
-    const std::string& pending_exception_trace() const { return pending_exception_trace_; }
+    const std::string& pending_exception_trace() const;
 
-    const std::string& last_error() const { return last_error_; }
-    uint64_t instructions_executed() const { return instructions_executed_; }
+    const std::string& last_error() const;
+    uint64_t instructions_executed() const;
     void set_instruction_limit(uint64_t limit) { instruction_limit_ = limit; }
 
     // Run <clinit> if class is not yet initialized.
@@ -184,6 +190,12 @@ public:
         int vm_lock_depth = 0;
         DexClassLinker* loader_linker = nullptr;
         uint32_t loader_id = 1;
+        // LibCore depth for the collector's safepoint rule; scopes skipped by the jump
+        // would otherwise leave it raised for the life of the thread.
+        uint32_t libcore_depth = 0;
+        uint32_t unsafe_releases = 0;
+        size_t handles = 0;
+        uint32_t suspended_libcore = 0;
     };
     static ThreadState CaptureThreadState();
 
@@ -193,6 +205,21 @@ public:
 
 private:
     DexValue ExecuteFrame(DexFrame* frame);
+    // Fast bytecode-to-bytecode call for invokes from a running frame; see CanInvokeDirect.
+    bool CanInvokeDirect(const DexMethod* method) const;
+    DexValue InvokeDirect(const DexMethod* method, const DexValue* args, size_t num_args);
+    // Frame-less execution of empty methods and plain field getters/setters.
+    void ClassifyTrivial(const DexMethod* method);
+    static DexField* ResolveFieldForJit(void* context, const DexMethod* method, uint32_t field_idx);
+    static DexObject* ResolveStringForJit(void* context, const DexMethod* method, uint32_t string_idx);
+    static DexField* ResolveStaticFieldForJit(void* context, const DexMethod* method, uint32_t field_idx);
+    static DexClass* ResolveTypeForJit(void* context, const DexMethod* method, uint32_t type_idx);
+    static DexObject* ClassObjectForJit(void* context, DexClass* klass);
+    bool RunTrivial(const DexMethod* method, const DexValue* args, size_t argc, DexValue* out);
+    // Call-site cache hit: enter the remembered target. Returns false on a miss; *ok tells
+    // whether the call completed without a pending exception.
+    bool TryCachedInvoke(DexFrame* frame, const art::Instruction* inst, bool is_range,
+                         bool is_static, bool* ok);
     DexValue RunBytecode(DexFrame* frame, const art::CodeItemDataAccessor& accessor);
 
     DexClass* ResolveClass(const DexMethod* context, uint32_t type_idx);
@@ -275,24 +302,8 @@ private:
 
     DexClassLinker* linker_ = nullptr;
     DexJniEnv* jni_env_ = nullptr;
-    std::string last_error_;
     uint64_t instruction_limit_ = UINT64_MAX;
     OatFile* oat_profile_ = nullptr;
-
-    // Per-thread interpreter state. One Interpreter instance is shared by every
-    // Java thread, so call depth, the instruction budget and the in-flight
-    // exception must not be: a thread blocked in Object.wait() releases the VM
-    // lock while its frames are still on the C++ stack.
-    static thread_local DexObject* pending_exception_;
-    static thread_local size_t depth_;
-    static thread_local uint64_t instructions_executed_;
-
-    // Live frames of this thread, outermost first.
-    static thread_local std::vector<StackSlot> call_stack_;
-
-    // Stack trace captured when the in-flight exception was thrown. Taken at throw
-    // time because by the time a caller reports it the frames are already unwound.
-    static thread_local std::string pending_exception_trace_;
 };
 
 // Drop ResolveMethod's stub/missing caches. Called on shutdown: the entries

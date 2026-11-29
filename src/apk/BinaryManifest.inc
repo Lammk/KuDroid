@@ -394,7 +394,9 @@ static ManifestInfo parseAxml(const std::vector<std::uint8_t>& data) {
                     } else if (isActivityTag) {
                         if (attrName == "name" && currentActivity.empty() && !attrVal.empty()) {
                             currentActivity = attrVal;
-                            if (firstActivityName.empty()) firstActivityName = attrVal;
+                            if (tagName == "activity" && firstActivityName.empty()) {
+                                firstActivityName = attrVal;
+                            }
                         } else if (tagName == "activity-alias" && attrName == "targetActivity" && !attrVal.empty()) {
                             aliasTarget = attrVal;
                         } else if (attrName == "exported") {
@@ -506,11 +508,9 @@ static ManifestInfo parseAxml(const std::vector<std::uint8_t>& data) {
                     if (!currentProvider.name.empty()) info.providers.push_back(currentProvider);
                     providerDepth = -1;
                 } else if (tagName == "activity" || tagName == "activity-alias") {
-                    // </activity>: if intent-filter MAIN+LAUNCHER appears between
-                    // Apparently this is the launcher activity.
-                    commitLauncher(currentActivity);
-                    commitActivity(!aliasTarget.empty() ? aliasTarget : currentActivity,
-                                   tagName == "activity-alias");
+                    const std::string resolved = !aliasTarget.empty() ? aliasTarget : currentActivity;
+                    commitLauncher(resolved);
+                    commitActivity(resolved, tagName == "activity-alias");
                     currentActivity.clear();
                     aliasTarget.clear();
                     sawActionMain = false;

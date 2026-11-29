@@ -79,7 +79,7 @@ public final class AssetManager implements AutoCloseable {
             File backing = new File((String) resolved[0]);
             long start = (Long) resolved[1];
             long length = (Long) resolved[2];
-            if (backing.isFile() && length > 0) {
+            if (backing.isFile() && length >= 0) {
                 FileInputStream in = new FileInputStream(backing);
                 long skipped = 0;
                 while (skipped < start) {

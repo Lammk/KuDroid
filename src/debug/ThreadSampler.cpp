@@ -1,4 +1,5 @@
 #include "kudroid/debug/ThreadSampler.h"
+#include "kudroid/BionicShim.h"
 
 #include <atomic>
 #include <cstddef>
@@ -159,8 +160,10 @@ int thread_sample_report(const char* reason) {
     if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return 0;
 
     char header[320];
-    std::snprintf(header, sizeof(header), "thread-sample-begin seq=%u reason=%s threads=%u",
-                  seq, reason != nullptr ? reason : "?", static_cast<unsigned>(count));
+    std::snprintf(header, sizeof(header),
+                  "thread-sample-begin seq=%u reason=%s threads=%u tls_traps=%llu",
+                  seq, reason != nullptr ? reason : "?", static_cast<unsigned>(count),
+                  static_cast<unsigned long long>(kudroid_tls_trap_count()));
     emit(header);
 
     // Which port is the sampler's own. The sampling thread is never the interesting

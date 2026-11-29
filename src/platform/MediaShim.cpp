@@ -4,6 +4,7 @@
 #include "kudroid/platform/MediaContainer.h"
 #include "kudroid/platform/MediaDecoder.h"
 #include "kudroid/platform/SurfaceTextureHost.h"
+#include "kudroid/VFSPathRemapper.h"
 #include <cctype>
 
 #include <fcntl.h>
@@ -226,10 +227,11 @@ extern "C" void bionic_AMediaDataSource_setClose(GuestMediaDataSource* source, v
     if (source != nullptr) source->close = close;
 }
 
-// NDK callback shapes: ssize_t readAt(userdata, off64_t offset, void* buffer, size_t size)
-// and ssize_t getSize(userdata).
+// NDK callback shapes: ssize_t readAt(userdata, off64_t offset, void* buffer, size_t size),
+// ssize_t getSize(userdata), void close(userdata).
 using DataSourceReadAt = int64_t (*)(void*, int64_t, void*, size_t);
 using DataSourceGetSize = int64_t (*)(void*);
+using DataSourceClose = void (*)(void*);
 
 // Byte source over the guest callbacks. The guest object may be deleted right after the
 // extractor is set up, so the callbacks and userdata are copied.
@@ -238,13 +240,20 @@ public:
     explicit CallbackSource(const GuestMediaDataSource& source)
         : userdata_(source.userdata),
           readAt_(reinterpret_cast<DataSourceReadAt>(source.readAt)),
-          getSize_(reinterpret_cast<DataSourceGetSize>(source.getSize)) {
+          getSize_(reinterpret_cast<DataSourceGetSize>(source.getSize)),
+          close_(reinterpret_cast<DataSourceClose>(source.close)) {
         size_ = getSize_ != nullptr ? getSize_(userdata_) : -1;
+    }
+    ~CallbackSource() override {
+        if (close_ != nullptr) close_(userdata_);
     }
     int64_t size() override { return size_ > 0 ? size_ : 0; }
     int64_t read(int64_t offset, void* dst, size_t n) override {
-        if (readAt_ == nullptr || offset < 0 || offset > size_) return -1;
-        const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(n), size_ - offset));
+        if (readAt_ == nullptr || offset < 0) return -1;
+        if (size_ >= 0 && offset > size_) return -1;
+        const size_t want = size_ >= 0
+                                ? static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(n), size_ - offset))
+                                : n;
         size_t done = 0;
         auto* out = static_cast<uint8_t*>(dst);
         while (done < want) {
@@ -260,6 +269,7 @@ private:
     void* userdata_;
     DataSourceReadAt readAt_;
     DataSourceGetSize getSize_;
+    DataSourceClose close_;
     int64_t size_ = -1;
 };
 
@@ -349,7 +359,8 @@ extern "C" int bionic_AMediaExtractor_setDataSourceFd(GuestMediaExtractor* extra
 }
 extern "C" int bionic_AMediaExtractor_setDataSource(GuestMediaExtractor* extractor, const char* path) {
     if (extractor == nullptr || path == nullptr) return kMediaErrorInvalidParameter;
-    const int fd = ::open(path, O_RDONLY);
+    const std::string remapped = VFSPathRemapper::getInstance().remap(path);
+    const int fd = ::open(remapped.c_str(), O_RDONLY);
     if (fd < 0) return kMediaErrorInvalidParameter;
     if (extractor->ownedFd >= 0) ::close(extractor->ownedFd);
     extractor->ownedFd = fd;
@@ -739,6 +750,7 @@ extern "C" ssize_t bionic_AMediaCodec_dequeueInputBuffer(GuestMediaCodec* codec,
 extern "C" ssize_t bionic_AMediaCodec_dequeueOutputBuffer(GuestMediaCodec* codec, void* info, int64_t timeoutUs) {
     if (!codec) return kMediaErrorInvalidParameter;
     std::unique_lock<std::mutex> lock(codec->mutex);
+    if (codec->outputEos && codec->pending.empty()) return kDequeueTryAgain;
     auto available = [&]() {
         if (!codec->started || codec->error || codec->pending.empty()) return false;
         return std::any_of(codec->outputs.begin(), codec->outputs.end(), [](const OutputSlot& slot) { return !slot.busy; });
@@ -774,13 +786,14 @@ extern "C" ssize_t bionic_AMediaCodec_dequeueOutputBuffer(GuestMediaCodec* codec
     codec->changed.notify_all();
     return static_cast<ssize_t>(slot);
 }
-extern "C" int bionic_AMediaCodec_releaseOutputBuffer(GuestMediaCodec* codec, size_t idx, bool render) {
+extern "C" int bionic_AMediaCodec_releaseOutputBuffer(GuestMediaCodec* codec, size_t idx, unsigned int render) {
     if (!codec) return kMediaErrorInvalidParameter;
+    const bool doRender = (render & 0xFFu) != 0;
     {
         std::lock_guard<std::mutex> lock(codec->mutex);
         if (idx >= codec->outputs.size() || !codec->outputs[idx].busy) return kMediaErrorInvalidParameter;
         auto& output = codec->outputs[idx];
-        if (render && codec->surfaceTexture && output.width > 0 && output.height > 0) {
+        if (doRender && codec->surfaceTexture && output.width > 0 && output.height > 0) {
             if (output.ptsUs < 0 || output.ptsUs > INT64_MAX / 1000 ||
                 !surface_texture::post(codec->surfaceTexture, std::move(output.data),
                                        output.width, output.height, output.ptsUs * 1000)) {
@@ -795,7 +808,7 @@ extern "C" int bionic_AMediaCodec_releaseOutputBuffer(GuestMediaCodec* codec, si
     return kMediaOk;
 }
 extern "C" int bionic_AMediaCodec_releaseOutputBufferAtTime(GuestMediaCodec* codec, size_t idx, int64_t) {
-    return bionic_AMediaCodec_releaseOutputBuffer(codec, idx, true);
+    return bionic_AMediaCodec_releaseOutputBuffer(codec, idx, 1u);
 }
 extern "C" uint8_t* bionic_AMediaCodec_getInputBuffer(GuestMediaCodec* codec, size_t idx, size_t* outSize) {
     if (outSize) *outSize = 0;
@@ -946,6 +959,11 @@ extern "C" int kudroid_media_frame_take(int* textureId, long long* timestampNs) 
     *timestampNs = kudroid::g_frames.front().second;
     kudroid::g_frames.pop_front();
     return 1;
+}
+
+extern "C" void kudroid_media_frames_reset(void) {
+    std::lock_guard<std::mutex> lock(kudroid::g_frameMutex);
+    kudroid::g_frames.clear();
 }
 
 namespace kudroid {

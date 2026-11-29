@@ -36,6 +36,56 @@ static void crashHandler(int sig, siginfo_t* info, void* ucontext) {
         }
     }
 #endif
+    // Handle emulated traps before emitting fatal-signal diagnostics.
+    if (sig == SIGTRAP) {
+        if (kudroid::bionic_handle_tpidr_trap(ucontext)) {
+            return;
+        }
+        if (kudroid::bionic_handle_sysreg_trap(ucontext)) {
+            static std::atomic<int> s_sysregTrapEmulated{0};
+            if (s_sysregTrapEmulated.load() < 5) {
+                ++s_sysregTrapEmulated;
+                signal_safe_log("KuDroidTrap", "SIGTRAP emulated as ARM64 sysreg");
+            }
+            return;
+        }
+        if (kudroid::bionic_handle_fmod_vorbis_trap(ucontext)) {
+            return;
+        }
+        if (kudroid::bionic_handle_jit26_trap(ucontext)) {
+            static std::atomic<int> s_jit26Seen{0};
+            if (s_jit26Seen.load() < 5) {
+                ++s_jit26Seen;
+                signal_safe_log("KuDroidTrap",
+                                "JIT26 prepare/detach trap with no script; "
+                                "stepped over (unprepared)");
+            }
+            return;
+        }
+        if (bionic_handle_guest_syscall_breakpoint(ucontext)) return;
+    }
+    if (sig == SIGILL) {
+        if (kudroid::bionic_handle_tpidr_trap(ucontext)) {
+            static std::atomic<int> s_illEmulated{0};
+            if (s_illEmulated.load() < 5) {
+                ++s_illEmulated;
+                signal_safe_log("KuDroidTrap", "SIGILL emulated as TPIDR");
+            }
+            return;
+        }
+        if (kudroid::bionic_handle_sysreg_trap(ucontext)) {
+            static std::atomic<int> s_sysregIllEmulated{0};
+            if (s_sysregIllEmulated.load() < 5) {
+                ++s_sysregIllEmulated;
+                signal_safe_log("KuDroidTrap", "SIGILL emulated as ARM64 sysreg");
+            }
+            return;
+        }
+        if (kudroid::bionic_handle_fmod_vorbis_trap(ucontext)) {
+            return;
+        }
+    }
+
     // Diagnostic: which fatal signal actually arrives. Per-signal caps: TRAP
     // fires constantly (TLS emulation), the rest are rare.
     if (sig == SIGTRAP || sig == SIGILL || sig == SIGBUS || sig == SIGSEGV ||
@@ -127,31 +177,6 @@ static void crashHandler(int sig, siginfo_t* info, void* ucontext) {
         }
     }
     if (sig == SIGTRAP) {
-        if (kudroid::bionic_handle_tpidr_trap(ucontext)) {
-            return; // handled successfully, resuming execution!
-        }
-        if (kudroid::bionic_handle_sysreg_trap(ucontext)) {
-            static std::atomic<int> s_sysregTrapEmulated{0};
-            if (s_sysregTrapEmulated.load() < 5) {
-                ++s_sysregTrapEmulated;
-                signal_safe_log("KuDroidTrap", "SIGTRAP emulated as ARM64 sysreg");
-            }
-            return;
-        }
-        if (kudroid::bionic_handle_fmod_vorbis_trap(ucontext)) {
-            return;
-        }
-        if (kudroid::bionic_handle_jit26_trap(ucontext)) {
-            static std::atomic<int> s_jit26Seen{0};
-            if (s_jit26Seen.load() < 5) {
-                ++s_jit26Seen;
-                signal_safe_log("KuDroidTrap",
-                                "JIT26 prepare/detach trap with no script; "
-                                "stepped over (unprepared)");
-            }
-            return;
-        }
-        if (bionic_handle_guest_syscall_breakpoint(ucontext)) return;
 #if defined(__APPLE__) && defined(__arm64__)
         if (ucontext != nullptr) {
             const auto& state = static_cast<const ucontext_t*>(ucontext)->uc_mcontext->__ss;
@@ -166,38 +191,11 @@ static void crashHandler(int sig, siginfo_t* info, void* ucontext) {
             signal_safe_log("KuDroidTrap", "SIGTRAP not emulated");
         }
         // Forward unrelated breakpoints to the previous handler.
-
-
-
-
         if (chainToPreviousHandler(sig)) {
             return;
         }
     }
-    // The same TLS breakpoints can arrive as SIGILL (observed at teardown while
-    // startup traps arrive as SIGTRAP). Pattern-gated like above: a genuine
-    // illegal instruction never matches our BRK range and falls through to the
-    // crash reporter untouched.
     if (sig == SIGILL) {
-        if (kudroid::bionic_handle_tpidr_trap(ucontext)) {
-            static std::atomic<int> s_illEmulated{0};
-            if (s_illEmulated.load() < 5) {
-                ++s_illEmulated;
-                signal_safe_log("KuDroidTrap", "SIGILL emulated as TPIDR");
-            }
-            return;
-        }
-        if (kudroid::bionic_handle_sysreg_trap(ucontext)) {
-            static std::atomic<int> s_sysregIllEmulated{0};
-            if (s_sysregIllEmulated.load() < 5) {
-                ++s_sysregIllEmulated;
-                signal_safe_log("KuDroidTrap", "SIGILL emulated as ARM64 sysreg");
-            }
-            return;
-        }
-        if (kudroid::bionic_handle_fmod_vorbis_trap(ucontext)) {
-            return;
-        }
 #if defined(__APPLE__) && defined(__arm64__)
         if (ucontext != nullptr) {
             const auto& state = static_cast<const ucontext_t*>(ucontext)->uc_mcontext->__ss;
@@ -365,25 +363,8 @@ static void crashHandler(int sig, siginfo_t* info, void* ucontext) {
         kudroid_persistent_breadcrumb(mark);
     }
 
-    // Mark fatal faults before handlers can leave through nonlocal exits.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    kudroid::native_note_fatal_signal(sig,
-                                      static_cast<unsigned long long>(currentThreadIdForCrash()));
-
+    // Defer native_note_fatal_signal until recovery, guest-handler, and JNI-guard
+    // paths have been ruled out so recoverable faults never disable the watchdog.
     // Record faults on recoverable worker threads.
 
 
@@ -554,6 +535,8 @@ static void crashHandler(int sig, siginfo_t* info, void* ucontext) {
         // 0.25s poll reads g_hasCrashed to show the modal and run teardown, so
         // a guest-handled fatal must not stay invisible.
         if (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS) {
+            kudroid::native_note_fatal_signal(
+                sig, static_cast<unsigned long long>(currentThreadIdForCrash()));
             g_hasCrashed.store(true);
             g_lastCrashTail[0] = '\0';
             extractLastLines(g_crashBuf, (size_t)g_crashLen, g_lastCrashTail,
@@ -615,53 +598,9 @@ host_fatal_path:;
         siglongjmp(g_jniGuardJmp, 1);
     }
 
-    // Fast path for recoverable worker faults, BEFORE the crash dump below.
-
-
-
-
-
-
-
-
-
-
-
-
-    {
-#if defined(__APPLE__)
-        const bool isHostMain = pthread_main_np() != 0;
-#else
-        const bool isHostMain =
-            g_mainThread != 0 && pthread_equal(pthread_self(), g_mainThread);
-#endif
-        const unsigned long long tid = currentThreadIdForCrash();
-        WorkerBudget* budget =
-            (!kudroid_fault_is_fatal(tid, isHostMain) && (sig == SIGSEGV || sig == SIGBUS))
-                ? worker_budget_for(tid)
-                : nullptr;
-        unsigned long long faultPc = 0;
-#if (defined(__aarch64__) || defined(__arm64__)) && defined(__APPLE__)
-        if (ucontext != nullptr) {
-            faultPc = static_cast<ucontext_t*>(ucontext)->uc_mcontext->__ss.__pc;
-        }
-#endif
-        const unsigned long long faultAddr =
-            info != nullptr ? reinterpret_cast<unsigned long long>(info->si_addr) : 0;
-        if (worker_budget_peek(budget, faultPc, faultAddr) &&
-            kudroid_try_skip_fault(sig, info, ucontext)) {
-            // Per-thread progress check lives in worker_budget_note: a 30s+
-            // gap since this thread's previous skip resets its budget, so a
-            // long session does not die on an isolated fault #129. A storm
-            // keeps its count and stays fatal.
-            const long long nowNs =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
-            worker_budget_note(budget, nowNs, faultPc, faultAddr);
-            return;
-        }
-    }
+    // All recoverable, guest-handled, and JNI-guarded paths have exited above.
+    kudroid::native_note_fatal_signal(
+        sig, static_cast<unsigned long long>(currentThreadIdForCrash()));
 
     if (logDirectory[0]) {
         // construct '<dir>/kudroid_crash.log' path without heap allocation.
@@ -885,34 +824,35 @@ host_fatal_path:;
                     crashWriteLine(fd, regbuf, rn, sizeof(regbuf));
                 }
 
-                // The faulting instruction itself.
-                //
-                // For SIGBUS/BUS_ADRALN the instruction is the whole answer and the
-                // registers are only supporting evidence: the encoding names the base
-                // register, the offset and the access width, which is what says whether the
-                // pointer was wrong or the access was wider than the pointer's alignment.
-                // Without it a misaligned 16-byte LDP and a misaligned 8-byte LDR look
-                // identical in the log, and they have different causes.
-                //
-                // Reading at pc is safe — it was just executed, so the page is mapped and
-                // readable. The neighbours are only read when they share pc's page, which
-                // keeps a diagnostic from becoming a second fault at a page boundary.
+                // Read the faulting instruction safely via vm_read_overwrite so a crash
+                // at a null or unmapped PC cannot double-fault inside the signal handler.
                 {
                     const uint64_t page = pc & ~static_cast<uint64_t>(0xFFF);
-                    const uint32_t* at_pc = reinterpret_cast<const uint32_t*>(pc);
+                    auto safeReadWord = [](uint64_t addr, uint32_t* out) -> bool {
+                        if (addr < 0x1000 || (addr & 3) != 0) return false;
+                        vm_size_t got = 0;
+                        const kern_return_t kr = vm_read_overwrite(
+                            mach_task_self(), static_cast<vm_address_t>(addr),
+                            sizeof(uint32_t), reinterpret_cast<vm_address_t>(out), &got);
+                        return kr == KERN_SUCCESS && got == sizeof(uint32_t);
+                    };
+                    uint32_t instWord = 0;
+                    const bool havePc = safeReadWord(pc, &instWord);
                     m = snprintf(sigline, sizeof(sigline),
-                                 "\n--- instruction at pc ---\ninst = 0x%08x\n",
-                                 (pc & 3) == 0 ? *at_pc : 0u);
+                                 "\n--- instruction at pc ---\ninst = %s0x%08x\n",
+                                 havePc ? "" : "(unreadable) ", instWord);
                     crashWriteLine(fd, sigline, m, sizeof(sigline));
-                    for (int d = -2; d <= 2; ++d) {
-                        const uint64_t a = pc + static_cast<uint64_t>(d * 4);
-                        if ((a & ~static_cast<uint64_t>(0xFFF)) != page) continue;
-                        if ((a & 3) != 0) continue;
-                        int n = snprintf(sigline, sizeof(sigline), "  %s0x%llx: 0x%08x\n",
-                                         d == 0 ? "-> " : "   ",
-                                         (unsigned long long)a,
-                                         *reinterpret_cast<const uint32_t*>(a));
-                        crashWriteLine(fd, sigline, n, sizeof(sigline));
+                    if (havePc) {
+                        for (int d = -2; d <= 2; ++d) {
+                            const uint64_t a = pc + static_cast<uint64_t>(d * 4);
+                            if ((a & ~static_cast<uint64_t>(0xFFF)) != page) continue;
+                            uint32_t word = 0;
+                            if (!safeReadWord(a, &word)) continue;
+                            int n = snprintf(sigline, sizeof(sigline), "  %s0x%llx: 0x%08x\n",
+                                             d == 0 ? "-> " : "   ",
+                                             (unsigned long long)a, word);
+                            crashWriteLine(fd, sigline, n, sizeof(sigline));
+                        }
                     }
                 }
 

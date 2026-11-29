@@ -20,18 +20,28 @@ public class ViewAnimator extends FrameLayout {
 
     public ViewAnimator(Context context) {
         super(context);
+        setMeasureAllChildren(true);
     }
 
     public ViewAnimator(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setMeasureAllChildren(true);
     }
 
     public ViewAnimator(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        setMeasureAllChildren(true);
     }
 
     public ViewAnimator(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setMeasureAllChildren(true);
+    }
+
+    @Override
+    public int getBaseline() {
+        final View current = getCurrentView();
+        return current != null ? current.getBaseline() : super.getBaseline();
     }
 
     public void setDisplayedChild(int whichChild) {

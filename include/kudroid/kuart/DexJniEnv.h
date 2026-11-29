@@ -73,13 +73,26 @@ public:
 
     // Reference management
     jobject AddLocalRef(DexObject* obj);
+    // Strong globals are counted: each AddGlobalRef needs its own DeleteGlobalRef.
     jobject AddGlobalRef(DexObject* obj);
     void DeleteLocalRef(jobject ref);
     void DeleteGlobalRef(jobject ref);
+    // Weak globals are tracked apart from strong ones and never keep an object alive.
+    jweak AddWeakGlobalRef(DexObject* obj);
+    void DeleteWeakGlobalRef(jweak ref);
+    // Arrays whose storage native code uses directly (Get<T>ArrayElements,
+    // GetPrimitiveArrayCritical) stay reachable until the matching release. Counted.
+    void PinArray(DexObject* array);
+    void UnpinArray(DexObject* array);
     static DexObject* Decode(jobject ref);
 
     void PushLocalFrame();
     void PopLocalFrame();
+
+    // Per-thread JNI attachment state (GetEnv / AttachCurrentThread / DetachCurrentThread).
+    static void AttachThread();
+    static void DetachThread();
+    static bool IsThreadAttached();
 
     // Native method binding (RegisterNatives from game JNI_OnLoad).
     jint RegisterNatives(DexClass* klass, const JNINativeMethod* methods, jint count);
@@ -122,6 +135,36 @@ public:
         std::lock_guard<std::mutex> lock(global_refs_mutex_);
         return global_refs_.count(obj) != 0;
     }
+    size_t NumWeakGlobalRefs() const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        return weak_global_refs_.size();
+    }
+    bool IsWeakGlobalRef(DexObject* obj) const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        return weak_global_refs_.count(obj) != 0;
+    }
+    // Visits every object held by a strong global reference.
+    template <typename Visit>
+    void ForEachGlobalRef(Visit visit) const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        for (const auto& entry : global_refs_) visit(entry.first);
+    }
+    // Visits every object held by a weak global reference.
+    template <typename Visit>
+    void ForEachWeakGlobalRef(Visit visit) const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        for (const auto& entry : weak_global_refs_) visit(entry.first);
+    }
+    size_t NumPinnedArrays() const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        return pinned_arrays_.size();
+    }
+    // Visits every array pinned by native code.
+    template <typename Visit>
+    void ForEachPinnedArray(Visit visit) const {
+        std::lock_guard<std::mutex> lock(global_refs_mutex_);
+        for (const auto& entry : pinned_arrays_) visit(entry.first);
+    }
 
 private:
     void InitFunctionTable();
@@ -158,7 +201,11 @@ private:
 
 
 
-    std::unordered_set<DexObject*> global_refs_;
+    // Strong global count per object, and weak global count per object.
+    std::unordered_map<DexObject*, uint32_t> global_refs_;
+    std::unordered_map<DexObject*, uint32_t> weak_global_refs_;
+    // Pin count per array.
+    std::unordered_map<DexObject*, size_t> pinned_arrays_;
     mutable std::mutex global_refs_mutex_;
 
     std::string last_error_;

@@ -61,4 +61,27 @@ inline uint32_t ModulatePixelAlpha(uint32_t pixel, int alpha) {
     return (pixel & 0xffffff) | (((pixel >> 24) * std::clamp(alpha, 0, 255) + 127) / 255 << 24);
 }
 
+// Source-over for straight (non-premultiplied) ARGB.
+inline uint32_t SourceOverPixel(uint32_t dst, uint32_t src) {
+    const uint32_t sa = src >> 24;
+    if (sa == 0) return dst;
+    if (sa == 255) return src;
+    const uint32_t da = dst >> 24, inverse = 255 - sa, denominator = sa * 255 + da * inverse;
+    auto mix = [&](int shift) {
+        return (((src >> shift) & 255) * sa * 255 + ((dst >> shift) & 255) * da * inverse + denominator / 2) /
+               denominator;
+    };
+    return ((denominator + 127) / 255) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0);
+}
+
+// Blends |src| onto |dst| with a Porter-Duff mode; negative means source-over.
+inline uint32_t BlendPixel(uint32_t dst, uint32_t src, int mode) {
+    return mode < 0 || mode == 3 ? SourceOverPixel(dst, src) : FilterPixelColor(dst, src, mode);
+}
+
+// An alpha-only bitmap draws the paint colour with the bitmap's alpha as coverage.
+inline uint32_t AlphaMaskPixel(uint32_t pixel, uint32_t color) {
+    return (color & 0xffffff) | (((pixel >> 24) * (color >> 24) + 127) / 255 << 24);
+}
+
 }  // namespace

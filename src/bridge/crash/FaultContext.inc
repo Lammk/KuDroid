@@ -103,25 +103,31 @@ struct WorkerBudget {
 };
 static WorkerBudget g_workerBudgets[8];
 
+static constexpr int kMaxSkipsPerPc = 1024;
+struct PcSkipSlot {
+    std::atomic<unsigned long long> pc{0};
+    std::atomic<int> count{0};
+};
+static PcSkipSlot g_pcSkips[32];
+
 void crashResetWorkerBudgets(void) {
     for (auto& slot : g_workerBudgets) {
         slot.tid.store(0, std::memory_order_relaxed);
         slot.count.store(0, std::memory_order_relaxed);
         slot.lastNs.store(0, std::memory_order_relaxed);
+        slot.lastPc.store(0, std::memory_order_relaxed);
+        slot.lastAddr.store(0, std::memory_order_relaxed);
+        slot.walk.store(0, std::memory_order_relaxed);
         slot.nullRun.store(0, std::memory_order_relaxed);
         slot.nullBurst.store(0, std::memory_order_relaxed);
     }
+    for (auto& slot : g_pcSkips) {
+        slot.pc.store(0, std::memory_order_relaxed);
+        slot.count.store(0, std::memory_order_relaxed);
+    }
 }
 
-// Process-wide per-pc skip ledger. Per-thread budgets are blind to a storm
-// spread across sibling workers: ~16 Job.Workers walked the SAME load in
-// lockstep, each staying far under its own cap while the fleet burned ~3000
-// skips into one uncommitted reservation and ended in SIGBUS at the cliff.
-// One load skipped more than a few hundred times process-wide is not
-// recovering anything — every skip poisons a destination register and steps
-// the walk deeper. Fixed table, atomics only (signal context: no locks, no
-// alloc). Untracked (table full of other pcs) fails open: per-thread budgets
-// still bound those.
+// Process-wide per-pc skip ledger. Fixed table, atomics only (signal context: no locks, no alloc).
 static void signal_safe_log(const char* tag, const char* msg) {
     char out[512];
     const int n = std::snprintf(out, sizeof(out), "[%s] %s\n", tag ? tag : "KuDroidTrap", msg ? msg : "");
@@ -130,13 +136,6 @@ static void signal_safe_log(const char* tag, const char* msg) {
         kudroid_persistent_breadcrumb(out);
     }
 }
-
-static constexpr int kMaxSkipsPerPc = 1024;
-struct PcSkipSlot {
-    std::atomic<unsigned long long> pc{0};
-    std::atomic<int> count{0};
-};
-static PcSkipSlot g_pcSkips[32];
 static bool pc_skip_peek(unsigned long long pc) {
     if (pc == 0) return true;
     for (const auto& s : g_pcSkips) {

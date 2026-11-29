@@ -135,7 +135,10 @@ uint64_t now_ns() {
 
 void copy_text(char* dst, size_t capacity, const char* src) {
     if (capacity == 0) return;
-    std::snprintf(dst, capacity, "%s", src != nullptr ? src : "?");
+    const char* s = src != nullptr ? src : "?";
+    const size_t n = std::min(std::strlen(s), capacity - 1);
+    std::memcpy(dst, s, n);
+    dst[n] = '\0';
 }
 
 // This thread's record, claimed on first use and kept for the thread's lifetime.
@@ -369,7 +372,9 @@ void watchdog_main() {
 
 
         const int fatal = g.fatal_signal.load(std::memory_order_acquire);
-        if (fatal != 0 && !fatal_announced) {
+        if (fatal == 0) {
+            fatal_announced = false;
+        } else if (!fatal_announced) {
             fatal_announced = true;
             char line[256];
             std::snprintf(line, sizeof(line),
@@ -398,18 +403,18 @@ void watchdog_main() {
         blocking_wait_report_idle(/*threshold_ms=*/30000);
 
         // Sample threads when loading stops making I/O progress.
-
-
-
-
-
-
-
         {
             const uint64_t lastNs = io_last_activity_ns();
+            const uint64_t lastSwap = kudroid_last_frame_presented_ns();
             const uint64_t nowNs = static_cast<uint64_t>(
                 std::chrono::steady_clock::now().time_since_epoch().count());
-            if (lastNs != 0 && nowNs > lastNs) {
+            const bool framesFlowing =
+                lastSwap != 0 && nowNs >= lastSwap &&
+                (nowNs - lastSwap) / 1000000ull < kFrameSilenceAfterMs;
+            if (framesFlowing) {
+                io_silence_seq = 0;
+                io_silence_last_ns = lastNs;
+            } else if (lastNs != 0 && nowNs > lastNs) {
                 const uint64_t silentMs = (nowNs - lastNs) / 1000000ull;
                 if (silentMs >= kIoSilenceAfterMs) {
                     if (io_silence_seq == 0) {
@@ -614,6 +619,8 @@ void start_watchdog_once() {
 }  // namespace
 
 void native_run_begin() {
+    g.fatal_thread_id.store(0, std::memory_order_relaxed);
+    g.fatal_signal.store(0, std::memory_order_release);
     static std::atomic<uint64_t> next_run{1};
     const uint64_t run = next_run.fetch_add(1, std::memory_order_relaxed);
     char line[160];

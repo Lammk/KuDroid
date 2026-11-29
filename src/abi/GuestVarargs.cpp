@@ -1277,15 +1277,17 @@ bool UnpackGuestVarargsToJvalues(const char* shorty, const GuestVarargs* registe
         val = 0;
         char type = *p;
         if (type == 'F') {
-            float f_val = 0.0f;
+            // Variadic C/C++ promotes float arguments to double; narrow back to float.
+            double d_val = 0.0;
             if (fp_idx < 8) {
-                uint32_t raw = static_cast<uint32_t>(registers->fp[fp_idx * 2]);
-                __builtin_memcpy(&f_val, &raw, sizeof(float));
+                uint64_t raw = registers->fp[fp_idx * 2];
+                __builtin_memcpy(&d_val, &raw, sizeof(double));
                 fp_idx++;
             } else if (stack_ptr != nullptr) {
-                uint32_t raw = static_cast<uint32_t>(*stack_ptr++);
-                __builtin_memcpy(&f_val, &raw, sizeof(float));
+                uint64_t raw = *stack_ptr++;
+                __builtin_memcpy(&d_val, &raw, sizeof(double));
             }
+            float f_val = static_cast<float>(d_val);
             __builtin_memcpy(&val, &f_val, sizeof(float));
         } else if (type == 'D') {
             double d_val = 0.0;
@@ -1307,7 +1309,8 @@ bool UnpackGuestVarargsToJvalues(const char* shorty, const GuestVarargs* registe
             }
             switch (type) {
                 case 'Z': {
-                    uint8_t z = (raw != 0) ? 1 : 0;
+                    // Variadic jboolean promotes to 32-bit int; ignore unspecified upper 32 bits.
+                    uint8_t z = (static_cast<uint32_t>(raw) != 0) ? 1 : 0;
                     __builtin_memcpy(&val, &z, sizeof(uint8_t));
                     break;
                 }

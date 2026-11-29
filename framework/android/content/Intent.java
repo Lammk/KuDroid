@@ -16,6 +16,8 @@ public class Intent implements android.os.Parcelable, Cloneable {
     public static final String ACTION_VIEW = "android.intent.action.VIEW";
     /** send action. */
     public static final String ACTION_SEND = "android.intent.action.SEND";
+    public static final String ACTION_MEDIA_BUTTON = "android.intent.action.MEDIA_BUTTON";
+    public static final String EXTRA_KEY_EVENT = "android.intent.extra.KEY_EVENT";
 
     private String mAction;
     private String mPackage;
@@ -422,7 +424,43 @@ public class Intent implements android.os.Parcelable, Cloneable {
     @Override
     public void writeToParcel(android.os.Parcel parcel, int flags) {
         parcel.writeString(mAction);
-        parcel.writeBundle(mExtras);
+        parcel.writeParcelable(mData, flags);
+        parcel.writeString(mType);
+        parcel.writeString(mPackage);
+        parcel.writeString(mClassName);
+        parcel.writeParcelable(mComponent, flags);
         parcel.writeInt(mFlags);
+        parcel.writeInt(mCategories.size());
+        for (String cat : mCategories) {
+            parcel.writeString(cat);
+        }
+        parcel.writeBundle(mExtras);
     }
+
+    public static final android.os.Parcelable.Creator<Intent> CREATOR =
+            new android.os.Parcelable.Creator<Intent>() {
+                @Override
+                public Intent createFromParcel(android.os.Parcel in) {
+                    Intent out = new Intent();
+                    out.mAction = in.readString();
+                    out.mData = in.readParcelable(android.net.Uri.class.getClassLoader());
+                    out.mType = in.readString();
+                    out.mPackage = in.readString();
+                    out.mClassName = in.readString();
+                    out.mComponent = in.readParcelable(ComponentName.class.getClassLoader());
+                    out.mFlags = in.readInt();
+                    int catCount = in.readInt();
+                    for (int i = 0; i < catCount; i++) {
+                        String cat = in.readString();
+                        if (cat != null) out.mCategories.add(cat);
+                    }
+                    out.mExtras = in.readBundle();
+                    return out;
+                }
+
+                @Override
+                public Intent[] newArray(int size) {
+                    return new Intent[size];
+                }
+            };
 }

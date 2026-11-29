@@ -1,6 +1,6 @@
 package java.lang;
 
-public final class StringBuffer implements CharSequence, Appendable {
+public final class StringBuffer implements java.io.Serializable, CharSequence, Appendable {
 
     private final StringBuilder delegate;
 

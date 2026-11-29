@@ -32,6 +32,7 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
     // Offsets into mString, computed once: scheme end (-1 if none), authority [start, end),
     // path [start, end), query start (-1 if none), fragment start (-1 if none).
     private int mSchemeEnd = -2;
+    private boolean mHasAuthority;
     private int mAuthorityStart;
     private int mAuthorityEnd;
     private int mPathStart;
@@ -101,8 +102,10 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
         final int pathLimit = query >= 0 ? query : limit;
         int authorityStart = 0;
         int authorityEnd = 0;
+        boolean hasAuthority = false;
         int pathStart = specificStart;
         if (s.startsWith("//", specificStart)) {
+            hasAuthority = true;
             authorityStart = specificStart + 2;
             int end = authorityStart;
             while (end < pathLimit && s.charAt(end) != '/') end++;
@@ -110,6 +113,7 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
             pathStart = end;
         }
         // An opaque URI ("mailto:a@b") has no path/query structure beyond its specific part.
+        mHasAuthority = hasAuthority;
         mAuthorityStart = authorityStart;
         mAuthorityEnd = authorityEnd;
         mPathStart = pathStart;
@@ -151,12 +155,12 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
 
     public String getAuthority() {
         parseParts();
-        return mAuthorityEnd > mAuthorityStart ? decode(mString.substring(mAuthorityStart, mAuthorityEnd)) : null;
+        return mHasAuthority ? decode(mString.substring(mAuthorityStart, mAuthorityEnd)) : null;
     }
 
     public String getEncodedAuthority() {
         parseParts();
-        return mAuthorityEnd > mAuthorityStart ? mString.substring(mAuthorityStart, mAuthorityEnd) : null;
+        return mHasAuthority ? mString.substring(mAuthorityStart, mAuthorityEnd) : null;
     }
 
     public String getUserInfo() {
@@ -361,40 +365,31 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
         return out.toString();
     }
 
-    /** Inverse of encode. Malformed input is passed through rather than throwing. */
+    /** Inverse of encode. Preserves literal '+' and handles multi-byte UTF-8 without truncation. */
     public static String decode(String s) {
         if (s == null) {
             return null;
         }
-        byte[] buf = new byte[s.length()];
-        int len = 0;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(s.length());
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c == '%' && i + 2 < s.length()) {
                 final int hi = hexValue(s.charAt(i + 1));
                 final int lo = hexValue(s.charAt(i + 2));
                 if (hi >= 0 && lo >= 0) {
-                    buf[len++] = (byte) ((hi << 4) | lo);
+                    out.write((hi << 4) | lo);
                     i += 2;
                     continue;
                 }
-                // Not a valid escape. Keeping the '%' is what the platform does; dropping it
-                // would silently corrupt a string that merely contains a percent sign.
             }
-            if (c == '+') {
-                buf[len++] = (byte) ' ';
-                continue;
-            }
-            byte[] bytes = utf8Bytes(s.substring(i, i + 1));
-            for (int k = 0; k < bytes.length && len < buf.length; k++) {
-                buf[len++] = bytes[k];
+            if (c < 0x80) {
+                out.write(c);
+            } else {
+                byte[] bytes = utf8Bytes(s.substring(i, i + 1));
+                out.write(bytes, 0, bytes.length);
             }
         }
-        byte[] exact = new byte[len];
-        for (int i = 0; i < len; i++) {
-            exact[i] = buf[i];
-        }
-        return new String(exact);
+        return new String(out.toByteArray());
     }
 
     private static boolean isUnreserved(char c) {
@@ -484,9 +479,11 @@ public final class Uri implements android.os.Parcelable, Comparable<Uri> {
         public Builder appendEncodedPath(String newSegment) {
             if (newSegment == null) throw new NullPointerException("newSegment");
             final String old = mPath == null ? "" : mPath;
-            if (old.endsWith("/") && newSegment.startsWith("/")) {
+            if (old.isEmpty()) {
+                mPath = newSegment.startsWith("/") ? newSegment : "/" + newSegment;
+            } else if (old.endsWith("/") && newSegment.startsWith("/")) {
                 mPath = old + newSegment.substring(1);
-            } else if (!old.isEmpty() && !old.endsWith("/") && !newSegment.startsWith("/")) {
+            } else if (!old.endsWith("/") && !newSegment.startsWith("/")) {
                 mPath = old + "/" + newSegment;
             } else {
                 mPath = old + newSegment;

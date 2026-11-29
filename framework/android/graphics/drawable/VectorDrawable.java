@@ -129,7 +129,13 @@ public class VectorDrawable extends Drawable {
     }
     @Override public int getIntrinsicWidth() { return width; }
     @Override public int getIntrinsicHeight() { return height; }
-    @Override public void setAlpha(int value) { alpha = Math.max(0, Math.min(255, value)); cache = null; invalidateSelf(); }
+    @Override public void setAlpha(int value) {
+        int clamped = Math.max(0, Math.min(255, value));
+        if (alpha != clamped) {
+            alpha = clamped;
+            invalidateSelf();
+        }
+    }
     public int getAlpha() { return alpha; }
     @Override public void setTint(int color) { setTintList(ColorStateList.valueOf(color)); }
     @Override public void setTintList(ColorStateList list) {
@@ -169,14 +175,18 @@ public class VectorDrawable extends Drawable {
             int[] pixels = nativeRasterize(paths.toArray(new String[paths.size()]), operations, argb,
                     w, h, viewportWidth, viewportHeight);
             if (pixels == null) throw new Resources.NotFoundException("Cannot rasterize vector drawable");
-            for (int i = 0; i < pixels.length; i++) {
-                int pixel = pixels[i];
-                int a = Math.round((pixel >>> 24) * Math.max(0, Math.min(1, rootAlpha)) * alpha / 255);
-                pixels[i] = (a << 24) | (pixel & 0xffffff);
+            float clampedRoot = Math.max(0f, Math.min(1f, rootAlpha));
+            if (clampedRoot < 1f) {
+                for (int i = 0; i < pixels.length; i++) {
+                    int pixel = pixels[i];
+                    int a = Math.round((pixel >>> 24) * clampedRoot);
+                    pixels[i] = (a << 24) | (pixel & 0xffffff);
+                }
             }
             cache = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
             cacheWidth = w; cacheHeight = h;
         }
+        paint.setAlpha(alpha);
         paint.setColorFilter(colorFilter != null ? colorFilter
                 : tint != null && tintMode != null ? new android.graphics.PorterDuffColorFilter(
                         stateColor(tint, getState()), tintMode) : null);

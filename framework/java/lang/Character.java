@@ -6,7 +6,7 @@ package java.lang;
  * Classification is exact for ASCII and approximate above U+007F.
  * Case conversion uses Unicode 13.0 simple mappings.
  */
-public final class Character implements Comparable<Character> {
+public final class Character implements Comparable<Character>, java.io.Serializable {
 
     public static final char MIN_VALUE = '\u0000';
     public static final char MAX_VALUE = '\uffff';
@@ -63,6 +63,28 @@ public final class Character implements Comparable<Character> {
 
     public static final byte DIRECTIONALITY_UNDEFINED = -1;
     public static final byte DIRECTIONALITY_LEFT_TO_RIGHT = 0;
+    public static final byte DIRECTIONALITY_RIGHT_TO_LEFT = 1;
+    public static final byte DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC = 2;
+    public static final byte DIRECTIONALITY_EUROPEAN_NUMBER = 3;
+    public static final byte DIRECTIONALITY_EUROPEAN_NUMBER_SEPARATOR = 4;
+    public static final byte DIRECTIONALITY_EUROPEAN_NUMBER_TERMINATOR = 5;
+    public static final byte DIRECTIONALITY_ARABIC_NUMBER = 6;
+    public static final byte DIRECTIONALITY_COMMON_NUMBER_SEPARATOR = 7;
+    public static final byte DIRECTIONALITY_NONSPACING_MARK = 8;
+    public static final byte DIRECTIONALITY_BOUNDARY_NEUTRAL = 9;
+    public static final byte DIRECTIONALITY_PARAGRAPH_SEPARATOR = 10;
+    public static final byte DIRECTIONALITY_SEGMENT_SEPARATOR = 11;
+    public static final byte DIRECTIONALITY_WHITESPACE = 12;
+    public static final byte DIRECTIONALITY_OTHER_NEUTRALS = 13;
+    public static final byte DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING = 14;
+    public static final byte DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE = 15;
+    public static final byte DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING = 16;
+    public static final byte DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE = 17;
+    public static final byte DIRECTIONALITY_POP_DIRECTIONAL_FORMAT = 18;
+    public static final byte DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE = 19;
+    public static final byte DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE = 20;
+    public static final byte DIRECTIONALITY_FIRST_STRONG_ISOLATE = 21;
+    public static final byte DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE = 22;
 
     private final char value;
 
@@ -79,6 +101,10 @@ public final class Character implements Comparable<Character> {
     }
 
     public int hashCode() {
+        return value;
+    }
+
+    public static int hashCode(char value) {
         return value;
     }
 
@@ -316,7 +342,139 @@ public final class Character implements Comparable<Character> {
     }
 
     public static byte getDirectionality(char c) {
-        return DIRECTIONALITY_LEFT_TO_RIGHT;
+        return getDirectionality((int) c);
+    }
+
+    /** Unicode Bidi_Class of the code point; unassigned code points report UNDEFINED. */
+    public static byte getDirectionality(int codePoint) {
+        if (codePoint < MIN_CODE_POINT || codePoint > MAX_CODE_POINT) return DIRECTIONALITY_UNDEFINED;
+        final String data = CharacterBidiTable.DATA;
+        int low = 0, high = data.length() / 3 - 1;
+        while (low < high) {
+            final int mid = (low + high + 1) >>> 1;
+            final int start = (data.charAt(mid * 3) << 16) | data.charAt(mid * 3 + 1);
+            if (start <= codePoint) low = mid;
+            else high = mid - 1;
+        }
+        return (byte) data.charAt(low * 3 + 2);
+    }
+
+    /** Unicode blocks; constants are created on demand from the generated block table. */
+    public static final class UnicodeBlock extends Subset {
+        private static final java.util.HashMap<String, UnicodeBlock> BY_NAME =
+                new java.util.HashMap<String, UnicodeBlock>();
+        private static final UnicodeBlock[] BY_INDEX = new UnicodeBlock[CharacterBlockTable.NAMES.length];
+
+        public static final UnicodeBlock BASIC_LATIN = named("BASIC_LATIN");
+        public static final UnicodeBlock LATIN_1_SUPPLEMENT = named("LATIN_1_SUPPLEMENT");
+        public static final UnicodeBlock GREEK = named("GREEK");
+        public static final UnicodeBlock CYRILLIC = named("CYRILLIC");
+        public static final UnicodeBlock ARABIC = named("ARABIC");
+        public static final UnicodeBlock HEBREW = named("HEBREW");
+        public static final UnicodeBlock THAI = named("THAI");
+        public static final UnicodeBlock HANGUL_JAMO = named("HANGUL_JAMO");
+        public static final UnicodeBlock GENERAL_PUNCTUATION = named("GENERAL_PUNCTUATION");
+        public static final UnicodeBlock CJK_SYMBOLS_AND_PUNCTUATION = named("CJK_SYMBOLS_AND_PUNCTUATION");
+        public static final UnicodeBlock HIRAGANA = named("HIRAGANA");
+        public static final UnicodeBlock KATAKANA = named("KATAKANA");
+        public static final UnicodeBlock KATAKANA_PHONETIC_EXTENSIONS = named("KATAKANA_PHONETIC_EXTENSIONS");
+        public static final UnicodeBlock CJK_UNIFIED_IDEOGRAPHS = named("CJK_UNIFIED_IDEOGRAPHS");
+        public static final UnicodeBlock CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A =
+                named("CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A");
+        public static final UnicodeBlock CJK_UNIFIED_IDEOGRAPHS_EXTENSION_B =
+                named("CJK_UNIFIED_IDEOGRAPHS_EXTENSION_B");
+        public static final UnicodeBlock CJK_COMPATIBILITY_IDEOGRAPHS = named("CJK_COMPATIBILITY_IDEOGRAPHS");
+        public static final UnicodeBlock HANGUL_SYLLABLES = named("HANGUL_SYLLABLES");
+        public static final UnicodeBlock HALFWIDTH_AND_FULLWIDTH_FORMS = named("HALFWIDTH_AND_FULLWIDTH_FORMS");
+        public static final UnicodeBlock EMOTICONS = named("EMOTICONS");
+
+        private UnicodeBlock(String name) {
+            super(name);
+        }
+
+        private static synchronized UnicodeBlock at(int index) {
+            UnicodeBlock block = BY_INDEX[index];
+            if (block == null) {
+                block = new UnicodeBlock(CharacterBlockTable.NAMES[index]);
+                BY_INDEX[index] = block;
+                BY_NAME.put(CharacterBlockTable.NAMES[index], block);
+                BY_NAME.put(canonical(CharacterBlockTable.UNICODE_NAMES[index]), block);
+            }
+            return block;
+        }
+
+        private static UnicodeBlock named(String name) {
+            final String[] names = CharacterBlockTable.NAMES;
+            for (int i = 0; i < names.length; i++) {
+                if (names[i].equals(name)) return at(i);
+            }
+            throw new IllegalArgumentException(name);
+        }
+
+        private static String canonical(String name) {
+            final StringBuilder sb = new StringBuilder(name.length());
+            for (int i = 0; i < name.length(); i++) {
+                final char c = name.charAt(i);
+                if (c != ' ' && c != '_' && c != '-') sb.append(toUpperCase(c));
+            }
+            return sb.toString();
+        }
+
+        public static UnicodeBlock of(char c) {
+            return of((int) c);
+        }
+
+        public static UnicodeBlock of(int codePoint) {
+            if (codePoint < MIN_CODE_POINT || codePoint > MAX_CODE_POINT) {
+                throw new IllegalArgumentException("Not a valid Unicode code point: " + codePoint);
+            }
+            final int[] ranges = CharacterBlockTable.RANGES;
+            int low = 0, high = ranges.length / 2 - 1;
+            while (low <= high) {
+                final int mid = (low + high) >>> 1;
+                if (codePoint < ranges[mid * 2]) high = mid - 1;
+                else if (codePoint > ranges[mid * 2 + 1]) low = mid + 1;
+                else return at(mid);
+            }
+            return null;
+        }
+
+        public static UnicodeBlock forName(String blockName) {
+            if (blockName == null) throw new NullPointerException();
+            final String key = canonical(blockName);
+            final String[] names = CharacterBlockTable.NAMES;
+            for (int i = 0; i < names.length; i++) {
+                if (canonical(names[i]).equals(key) || canonical(CharacterBlockTable.UNICODE_NAMES[i]).equals(key)) {
+                    return at(i);
+                }
+            }
+            throw new IllegalArgumentException("Not a valid block name: " + blockName);
+        }
+    }
+
+    /** A named subset of the Unicode character set. */
+    public static class Subset {
+        private final String name;
+
+        protected Subset(String name) {
+            if (name == null) throw new NullPointerException("name");
+            this.name = name;
+        }
+
+        @Override
+        public final boolean equals(Object obj) {
+            return this == obj;
+        }
+
+        @Override
+        public final int hashCode() {
+            return super.hashCode();
+        }
+
+        @Override
+        public final String toString() {
+            return name;
+        }
     }
 
     // Case conversion.

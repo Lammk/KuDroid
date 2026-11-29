@@ -19,6 +19,11 @@ public abstract class InputEvent {
      */
     public abstract int getSource();
 
+    /** True when every bit of |source| is part of this event's source. */
+    public boolean isFromSource(int source) {
+        return (getSource() & source) == source;
+    }
+
     /**
      * ID of the input device that generated the event.
      */

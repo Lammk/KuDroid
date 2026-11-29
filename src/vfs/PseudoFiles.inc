@@ -175,9 +175,10 @@ bool VFSPathRemapper::init_pseudo_files() {
     const std::string pkg =
         packageName_.empty() ? "com.kudroid.app" : packageName_;
     files.push_back({"proc/self/cmdline", std::string(pkg.c_str(), pkg.size() + 1), false});
+    const std::string pidStr = std::to_string(static_cast<long>(::getpid()));
     files.push_back({"proc/self/stat",
-         "1 (" + pkg +
-         ") S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 "
+         pidStr + " (" + pkg +
+         ") S 0 " + pidStr + " " + pidStr + " 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 "
          "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
          false});
     // Stock debuggerd signal mask (ABRT/BUS/FPE/ILL/SEGV/STKFLT/TRAP) with
@@ -185,7 +186,7 @@ bool VFSPathRemapper::init_pseudo_files() {
     // against. Guest-installed handlers are dispatched underneath regardless.
     files.push_back({"proc/self/status",
          "Name:\t" + pkg +
-         "\nState:\tS (sleeping)\nTgid:\t1\nPid:\t1\nPPid:\t0\n"
+         "\nState:\tS (sleeping)\nTgid:\t" + pidStr + "\nPid:\t" + pidStr + "\nPPid:\t0\n"
          "TracerPid:\t0\nUid:\t10000\t10000\t10000\t10000\n"
          "Gid:\t10000\t10000\t10000\t10000\nThreads:\t1\n"
          "SigQ:\t0/2080\nSigPnd:\t0000000000000000\n"

@@ -115,6 +115,18 @@ bool UnsafeAddress(DexObject* obj, uint64_t offset, size_t width, uint8_t** addr
 
 bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValue* args,
                             size_t num_args, DexValue* result) {
+    if (std::strcmp(name, "allocateInstance") == 0) {
+        DexClass* klass = num_args > 1 ? ClassOf(interp, args[1].l) : nullptr;
+        if (klass == nullptr || klass->is_stub || klass->IsInterface() || klass->IsAbstract() ||
+            klass->is_primitive || klass->is_array) {
+            interp->ThrowException("Ljava/lang/InstantiationException;",
+                                   klass != nullptr ? klass->PrettyName() : "null");
+            return true;
+        }
+        if (!interp->EnsureInitialized(klass)) return true;
+        result->l = interp->linker()->AllocObject(klass);
+        return true;
+    }
     if (std::strcmp(name, "objectFieldOffset") == 0) {
         DexField* field = num_args > 1 && args[1].l != nullptr ? FieldFromObject(args[1].l)
                                                               : nullptr;
@@ -139,6 +151,26 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
             scale = DexClassLinker::ElementSize(klass->component_type);
         }
         *result = DexValue::Int(static_cast<int32_t>(scale > 0 ? scale : 1));
+        return true;
+    }
+    if (std::strcmp(name, "addressSize") == 0) {
+        *result = DexValue::Int(static_cast<int32_t>(sizeof(void*)));
+        return true;
+    }
+    if (std::strcmp(name, "pageSize") == 0) {
+        *result = DexValue::Int(4096);
+        return true;
+    }
+    if (std::strcmp(name, "loadFence") == 0) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return true;
+    }
+    if (std::strcmp(name, "storeFence") == 0) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        return true;
+    }
+    if (std::strcmp(name, "fullFence") == 0) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         return true;
     }
     if (std::strcmp(name, "compareAndSwapInt") == 0) {
@@ -189,13 +221,174 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         *result = DexValue::Int(success ? 1 : 0);
         return true;
     }
+    if (std::strcmp(name, "getAndAddInt") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int32_t delta = num_args > 3 ? args[3].i : 0;
+        uint8_t* addr = nullptr;
+        int32_t prev = 0;
+        if (UnsafeAddress(obj, offset, sizeof(int32_t), &addr)) {
+            prev = __atomic_fetch_add(reinterpret_cast<int32_t*>(addr), delta, __ATOMIC_SEQ_CST);
+        }
+        *result = DexValue::Int(prev);
+        return true;
+    }
+    if (std::strcmp(name, "getAndAddLong") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int64_t delta = num_args > 3 ? args[3].j : 0;
+        uint8_t* addr = nullptr;
+        int64_t prev = 0;
+        if (UnsafeAddress(obj, offset, sizeof(int64_t), &addr)) {
+            prev = __atomic_fetch_add(reinterpret_cast<int64_t*>(addr), delta, __ATOMIC_SEQ_CST);
+        }
+        *result = DexValue::Long(prev);
+        return true;
+    }
+    if (std::strcmp(name, "getAndSetInt") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int32_t val = num_args > 3 ? args[3].i : 0;
+        uint8_t* addr = nullptr;
+        int32_t prev = 0;
+        if (UnsafeAddress(obj, offset, sizeof(int32_t), &addr)) {
+            prev = __atomic_exchange_n(reinterpret_cast<int32_t*>(addr), val, __ATOMIC_SEQ_CST);
+        }
+        *result = DexValue::Int(prev);
+        return true;
+    }
+    if (std::strcmp(name, "getAndSetLong") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int64_t val = num_args > 3 ? args[3].j : 0;
+        uint8_t* addr = nullptr;
+        int64_t prev = 0;
+        if (UnsafeAddress(obj, offset, sizeof(int64_t), &addr)) {
+            prev = __atomic_exchange_n(reinterpret_cast<int64_t*>(addr), val, __ATOMIC_SEQ_CST);
+        }
+        *result = DexValue::Long(prev);
+        return true;
+    }
+    if (std::strcmp(name, "getAndSetObject") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        DexObject* val = num_args > 3 ? args[3].l : nullptr;
+        uint8_t* addr = nullptr;
+        DexObject* prev = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(DexObject*), &addr)) {
+            prev = __atomic_exchange_n(reinterpret_cast<DexObject**>(addr), val, __ATOMIC_SEQ_CST);
+        }
+        *result = DexValue::Ref(prev);
+        return true;
+    }
+    if (std::strcmp(name, "getBoolean") == 0 || std::strcmp(name, "getBooleanVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        uint8_t val = 0;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            val = name[10] != '\0' ? __atomic_load_n(addr, __ATOMIC_SEQ_CST) : *addr;
+        }
+        *result = DexValue::Int(val != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "putBoolean") == 0 || std::strcmp(name, "putBooleanVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t val = (num_args > 3 && args[3].i != 0) ? 1 : 0;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[10] != '\0') __atomic_store_n(addr, val, __ATOMIC_SEQ_CST);
+            else *addr = val;
+        }
+        return true;
+    }
+    if (std::strcmp(name, "getByte") == 0 || std::strcmp(name, "getByteVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        int8_t val = 0;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            val = name[7] != '\0'
+                      ? __atomic_load_n(reinterpret_cast<int8_t*>(addr), __ATOMIC_SEQ_CST)
+                      : *reinterpret_cast<int8_t*>(addr);
+        }
+        *result = DexValue::Int(val);
+        return true;
+    }
+    if (std::strcmp(name, "putByte") == 0 || std::strcmp(name, "putByteVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int8_t val = num_args > 3 ? static_cast<int8_t>(args[3].i) : 0;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[7] != '\0') {
+                __atomic_store_n(reinterpret_cast<int8_t*>(addr), val, __ATOMIC_SEQ_CST);
+            } else {
+                *reinterpret_cast<int8_t*>(addr) = val;
+            }
+        }
+        return true;
+    }
+    if (std::strcmp(name, "getShort") == 0 || std::strcmp(name, "getShortVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        int16_t val = 0;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            std::memcpy(&val, addr, sizeof(val));
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
+        *result = DexValue::Int(val);
+        return true;
+    }
+    if (std::strcmp(name, "putShort") == 0 || std::strcmp(name, "putShortVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        int16_t val = num_args > 3 ? static_cast<int16_t>(args[3].i) : 0;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
+            std::memcpy(addr, &val, sizeof(val));
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        return true;
+    }
+    if (std::strcmp(name, "getChar") == 0 || std::strcmp(name, "getCharVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        uint16_t val = 0;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            std::memcpy(&val, addr, sizeof(val));
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
+        *result = DexValue::Int(val);
+        return true;
+    }
+    if (std::strcmp(name, "putChar") == 0 || std::strcmp(name, "putCharVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint16_t val = num_args > 3 ? static_cast<uint16_t>(args[3].i) : 0;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
+            std::memcpy(addr, &val, sizeof(val));
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        return true;
+    }
     if (std::strcmp(name, "getInt") == 0 || std::strcmp(name, "getIntVolatile") == 0) {
         DexObject* obj = num_args > 1 ? args[1].l : nullptr;
         uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
         uint8_t* addr = nullptr;
         int32_t val = 0;
         if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[6] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
             std::memcpy(&val, addr, sizeof(val));
+            if (name[6] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
         }
         *result = DexValue::Int(val);
         return true;
@@ -207,7 +400,34 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         int32_t val = num_args > 3 ? args[3].i : 0;
         uint8_t* addr = nullptr;
         if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[6] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
             std::memcpy(addr, &val, sizeof(val));
+            if (name[6] == 'V') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        return true;
+    }
+    if (std::strcmp(name, "getFloat") == 0 || std::strcmp(name, "getFloatVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        float val = 0.0f;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            std::memcpy(&val, addr, sizeof(val));
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
+        *result = DexValue::Float(val);
+        return true;
+    }
+    if (std::strcmp(name, "putFloat") == 0 || std::strcmp(name, "putFloatVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        float val = num_args > 3 ? args[3].f : 0.0f;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
+            std::memcpy(addr, &val, sizeof(val));
+            if (name[8] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         return true;
     }
@@ -217,7 +437,9 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         uint8_t* addr = nullptr;
         int64_t val = 0;
         if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
             std::memcpy(&val, addr, sizeof(val));
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
         }
         *result = DexValue::Long(val);
         return true;
@@ -229,7 +451,34 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         int64_t val = num_args > 3 ? args[3].j : 0;
         uint8_t* addr = nullptr;
         if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[7] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
             std::memcpy(addr, &val, sizeof(val));
+            if (name[7] == 'V') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        return true;
+    }
+    if (std::strcmp(name, "getDouble") == 0 || std::strcmp(name, "getDoubleVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        uint8_t* addr = nullptr;
+        double val = 0.0;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            std::memcpy(&val, addr, sizeof(val));
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
+        *result = DexValue::Double(val);
+        return true;
+    }
+    if (std::strcmp(name, "putDouble") == 0 || std::strcmp(name, "putDoubleVolatile") == 0) {
+        DexObject* obj = num_args > 1 ? args[1].l : nullptr;
+        uint64_t offset = num_args > 2 ? static_cast<uint64_t>(args[2].j) : 0;
+        double val = num_args > 3 ? args[3].d : 0.0;
+        uint8_t* addr = nullptr;
+        if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
+            std::memcpy(addr, &val, sizeof(val));
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         return true;
     }
@@ -239,7 +488,9 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         uint8_t* addr = nullptr;
         DexObject* val = nullptr;
         if (UnsafeAddress(obj, offset, sizeof(DexObject*), &addr)) {
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_SEQ_CST);
             std::memcpy(&val, addr, sizeof(val));
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_ACQUIRE);
         }
         *result = DexValue::Ref(val);
         return true;
@@ -251,7 +502,9 @@ bool Invoke_sun_misc_Unsafe(Interpreter* interp, const char* name, const DexValu
         DexObject* val = num_args > 3 ? args[3].l : nullptr;
         uint8_t* addr = nullptr;
         if (UnsafeAddress(obj, offset, sizeof(val), &addr)) {
+            if (name[9] != '\0') __atomic_thread_fence(__ATOMIC_RELEASE);
             std::memcpy(addr, &val, sizeof(val));
+            if (name[9] == 'V') __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         return true;
     }
@@ -459,11 +712,20 @@ bool Invoke_VectorDrawable(Interpreter* interp, const char* name, const DexValue
         text.emplace_back(GetStringUtf8(value));
     }
     DexClass* klass = interp->linker()->FindClass("[I");
-    DexArray* output = klass ? interp->linker()->AllocArray(klass, static_cast<int32_t>(count)) : nullptr;
+    // The output is held while the lock is released; the inputs are arguments, reachable
+    // from the caller's frame, and the path text is copied.
+    GcHandleScope handles;
+    DexArray* output =
+        klass ? handles.Hold(interp->linker()->AllocArray(klass, static_cast<int32_t>(count))) : nullptr;
     if (!output) { interp->ThrowException("Ljava/lang/OutOfMemoryError;", "vector bitmap"); return true; }
-    if (kudroid::rasterize_vector(text, reinterpret_cast<const float*>(commands->Data()),
-            reinterpret_cast<const uint32_t*>(colors->Data()), width, height,
-            args[5].f, args[6].f, reinterpret_cast<uint32_t*>(output->Data()))) result->l = output;
+    bool ok = false;
+    {
+        VmLockSafeRelease unlocked;
+        ok = kudroid::rasterize_vector(text, reinterpret_cast<const float*>(commands->Data()),
+                reinterpret_cast<const uint32_t*>(colors->Data()), width, height,
+                args[5].f, args[6].f, reinterpret_cast<uint32_t*>(output->Data()));
+    }
+    if (ok) result->l = output;
     return true;
 }
 
@@ -471,14 +733,36 @@ kudroid::ResourceStyleConfig ReadResourceConfig(const std::string& locale, DexOb
     kudroid::ResourceStyleConfig result;
     result.locale = locale;
     result.sdk = sdk;
-    result.ui_mode = GetIntField(config, "uiMode", 0);
-    result.width_dp = GetIntField(config, "screenWidthDp", 0);
-    result.height_dp = GetIntField(config, "screenHeightDp", 0);
-    result.smallest_width_dp = GetIntField(config, "smallestScreenWidthDp", 0);
-    result.orientation = GetIntField(config, "orientation", 0);
-    result.density = GetIntField(config, "densityDpi", 0);
-    result.screen_layout = GetIntField(config, "screenLayout", 0);
-    result.color_mode = GetIntField(config, "colorMode", 0);
+    if (config == nullptr || config->clazz == nullptr) return result;
+    static const DexClass* s_cached_cls = nullptr;
+    static int32_t s_off_ui = -1, s_off_w = -1, s_off_h = -1, s_off_sw = -1;
+    static int32_t s_off_ori = -1, s_off_dpi = -1, s_off_sl = -1, s_off_cm = -1;
+    if (s_cached_cls != config->clazz) {
+        auto off_of = [&](const char* f_name) -> int32_t {
+            DexField* f = config->clazz->FindInstanceField(f_name, "I");
+            return f != nullptr ? static_cast<int32_t>(f->offset_or_slot) : -1;
+        };
+        s_off_ui = off_of("uiMode");
+        s_off_w = off_of("screenWidthDp");
+        s_off_h = off_of("screenHeightDp");
+        s_off_sw = off_of("smallestScreenWidthDp");
+        s_off_ori = off_of("orientation");
+        s_off_dpi = off_of("densityDpi");
+        s_off_sl = off_of("screenLayout");
+        s_off_cm = off_of("colorMode");
+        s_cached_cls = config->clazz;
+    }
+    auto rd = [&](int32_t off) {
+        return off >= 0 ? config->GetField<int32_t>(static_cast<uint32_t>(off)) : 0;
+    };
+    result.ui_mode = rd(s_off_ui);
+    result.width_dp = rd(s_off_w);
+    result.height_dp = rd(s_off_h);
+    result.smallest_width_dp = rd(s_off_sw);
+    result.orientation = rd(s_off_ori);
+    result.density = rd(s_off_dpi);
+    result.screen_layout = rd(s_off_sl);
+    result.color_mode = rd(s_off_cm);
     return result;
 }
 
@@ -490,7 +774,9 @@ bool Invoke_android_content_res_Resources(Interpreter* interp, const char* name,
         std::strcmp(name, "nativeGetPoolString") == 0 ||
         std::strcmp(name, "nativeGetResourceName") == 0) originalArgs = 1;
     else if (std::strcmp(name, "nativeGetIdentifier") == 0) originalArgs = 3;
-    else if (std::strcmp(name, "nativeGetStyle") == 0) originalArgs = 4;
+    else if (std::strcmp(name, "nativeGetStyle") == 0 ||
+             std::strcmp(name, "nativeGetArray") == 0) originalArgs = 4;
+    else if (std::strcmp(name, "nativeGetQuantityString") == 0) originalArgs = 5;
     else if (std::strcmp(name, "nativeGetValue") == 0) originalArgs = 6;
     const kudroid::ScopedAssetDirectory assets(originalArgs && num_args > originalArgs
         ? GetStringUtf8(args[originalArgs]) : "");
@@ -500,16 +786,62 @@ bool Invoke_android_content_res_Resources(Interpreter* interp, const char* name,
     }
     if (std::strcmp(name, "nativeReadResource") == 0 && num_args >= 1) {
         result->l = nullptr;
-        char* path = nullptr; int64_t offset = 0, length = 0;
-        if (kudroid_package_resolve_bytes(GetStringUtf8(args[0]), &path, &offset, &length) <= 0 ||
-            path == nullptr || offset < 0 || length <= 0 || length > 16 * 1024 * 1024) {
-            std::free(path); return true;
+        const std::string entry = GetStringUtf8(args[0]);
+        std::vector<char> bytes;
+        bool ok = false;
+        {
+            VmLockRelease unlocked;
+            char* path = nullptr; int64_t offset = 0, length = 0;
+            if (kudroid_package_resolve_bytes(entry.c_str(), &path, &offset, &length) > 0 &&
+                path != nullptr && offset >= 0 && length > 0 && length <= 16 * 1024 * 1024) {
+                std::ifstream stream(path, std::ios::binary);
+                if (stream && stream.seekg(offset, std::ios::beg)) {
+                    bytes.resize(static_cast<size_t>(length));
+                    ok = static_cast<bool>(
+                        stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size())));
+                }
+            }
+            std::free(path);
         }
-        std::ifstream stream(path, std::ios::binary); std::free(path);
-        if (!stream || !stream.seekg(offset, std::ios::beg)) return true;
-        std::vector<char> bytes(static_cast<size_t>(length));
-        if (!stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return true;
-        result->l = NewByteArray(interp->linker(), bytes.data(), bytes.size());
+        if (ok) result->l = NewByteArray(interp->linker(), bytes.data(), bytes.size());
+        return true;
+    }
+    if (std::strcmp(name, "nativeGetArray") == 0 && num_args >= 4) {
+        const auto config = ReadResourceConfig(GetStringUtf8(args[1]), args[2].l, args[3].i);
+        std::vector<kudroid::ResourceScalar> items;
+        if (!kudroid::resource_get_array(static_cast<uint32_t>(args[0].i), config, &items)) {
+            result->l = nullptr;
+            return true;
+        }
+        DexClass* klass = interp->linker()->FindClass("[I");
+        DexArray* array = klass != nullptr ? interp->linker()->AllocArray(
+                klass, static_cast<int32_t>(items.size() * 3)) : nullptr;
+        if (array == nullptr) {
+            interp->ThrowException("Ljava/lang/OutOfMemoryError;", "array resource");
+            return true;
+        }
+        int32_t index = 0;
+        for (const auto& item : items) {
+            array->Set<int32_t>(index++, item.type);
+            array->Set<int32_t>(index++, static_cast<int32_t>(item.data));
+            array->Set<int32_t>(index++, static_cast<int32_t>(item.resource_id));
+        }
+        result->l = array;
+        return true;
+    }
+    if (std::strcmp(name, "nativeGetQuantityString") == 0 && num_args >= 5) {
+        if (interp == nullptr || interp->linker() == nullptr) {
+            result->l = nullptr;
+            return true;
+        }
+        const auto config = ReadResourceConfig(GetStringUtf8(args[2]), args[3].l, args[4].i);
+        std::string text;
+        if (!kudroid::resource_get_plural(static_cast<uint32_t>(args[0].i), args[1].i, config,
+                                          &text)) {
+            result->l = nullptr;
+            return true;
+        }
+        result->l = reinterpret_cast<DexObject*>(interp->linker()->NewString(text.c_str()));
         return true;
     }
     if (std::strcmp(name, "nativeGetStyle") == 0 && num_args >= 4) {
@@ -548,14 +880,32 @@ bool Invoke_android_content_res_Resources(Interpreter* interp, const char* name,
         const bool found = output != nullptr && kudroid::resource_get_value(
                 static_cast<uint32_t>(args[0].i), config, args[3].i != 0, &value);
         if (found) {
-            auto set = [output](const char* field, uint32_t data) {
-                if (DexField* f = output->clazz->FindInstanceField(field, "I"))
-                    output->SetField<int32_t>(f->offset_or_slot, static_cast<int32_t>(data));
-            };
-            set("type", value.type); set("data", value.data); set("resourceId", value.resource_id);
-            set("assetCookie", 1);
-            SetRefField(output, "string", "Ljava/lang/CharSequence;", value.type == 3
-                    ? interp->linker()->NewString(value.text.c_str()) : nullptr);
+            static const DexClass* s_tv_cls = nullptr;
+            static int32_t s_off_type = -1, s_off_data = -1, s_off_resid = -1;
+            static int32_t s_off_cookie = -1, s_off_str = -1;
+            if (s_tv_cls != output->clazz) {
+                auto off_i = [&](const char* f_name) -> int32_t {
+                    DexField* f = output->clazz->FindInstanceField(f_name, "I");
+                    return f != nullptr ? static_cast<int32_t>(f->offset_or_slot) : -1;
+                };
+                s_off_type = off_i("type");
+                s_off_data = off_i("data");
+                s_off_resid = off_i("resourceId");
+                s_off_cookie = off_i("assetCookie");
+                DexField* f_str =
+                    output->clazz->FindInstanceField("string", "Ljava/lang/CharSequence;");
+                s_off_str = f_str != nullptr ? static_cast<int32_t>(f_str->offset_or_slot) : -1;
+                s_tv_cls = output->clazz;
+            }
+            if (s_off_type >= 0) output->SetField<int32_t>(static_cast<uint32_t>(s_off_type), value.type);
+            if (s_off_data >= 0) output->SetField<int32_t>(static_cast<uint32_t>(s_off_data), static_cast<int32_t>(value.data));
+            if (s_off_resid >= 0) output->SetField<int32_t>(static_cast<uint32_t>(s_off_resid), static_cast<int32_t>(value.resource_id));
+            if (s_off_cookie >= 0) output->SetField<int32_t>(static_cast<uint32_t>(s_off_cookie), 1);
+            if (s_off_str >= 0) {
+                output->SetField<DexObject*>(
+                    static_cast<uint32_t>(s_off_str),
+                    value.type == 3 ? interp->linker()->NewString(value.text.c_str()) : nullptr);
+            }
         }
         *result = DexValue::Int(found ? 1 : 0);
         return true;
@@ -620,7 +970,7 @@ bool Invoke_android_content_res_Resources(Interpreter* interp, const char* name,
 bool Invoke_android_view_Display(const char* name, DexValue* result) {
     if (std::strcmp(name, "nativeGetDensity") != 0) return false;
     const float density = g_metalLayerDensity;
-    result->f = std::isfinite(density) && density > 0.0f ? density : 1.0f;
+    *result = DexValue::Float(std::isfinite(density) && density > 0.0f ? density : 1.0f);
     return true;
 }
 
@@ -632,7 +982,7 @@ bool Invoke_android_os_MessageQueue(Interpreter* /*interp*/, const char* name,
                                     const DexValue* args, size_t num_args,
                                     DexValue* result) {
     if (std::strcmp(name, "nativeInit") == 0) {
-        result->j = kudroid_looper_init();
+        *result = DexValue::Long(kudroid_looper_init());
         return true;
     }
     if (std::strcmp(name, "nativeDestroy") == 0) {
@@ -644,7 +994,7 @@ bool Invoke_android_os_MessageQueue(Interpreter* /*interp*/, const char* name,
             // Release the VM lock for the wait, exactly as Monitor::Wait does.
             // Otherwise an idle Looper would hold the global lock while it
             // sleeps and no other thread (render, workers) could run.
-            kudroid::kuart::VmLockRelease unlocked;
+            kudroid::kuart::VmLockSafeRelease unlocked;
             kudroid_looper_poll(args[0].j, args[1].j);
         }
         return true;

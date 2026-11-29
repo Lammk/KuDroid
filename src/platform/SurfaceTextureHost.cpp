@@ -33,6 +33,7 @@ std::mutex mutex;
 std::unordered_map<int, Texture> textures;
 std::unordered_map<void*, Context> contexts;
 std::atomic<bool> hasExternalShaders{false};
+std::atomic<bool> hasExternalTextures{false};
 thread_local unsigned savedBinding = 0;
 thread_local unsigned currentProgram = 0;
 thread_local std::vector<int> currentSamplers;
@@ -124,12 +125,13 @@ bool bind(unsigned target, unsigned texture) {
         f(kTexture2D, 0x2803, 0x812f);
     }
     bind2d(previous);
+    hasExternalTextures.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mutex);
     contexts[context()].bindings[unit] = texture;
     return true;
 }
 void deleted_textures(int count, const unsigned* names) {
-    if (!names || count <= 0) return;
+    if (!names || count <= 0 || !hasExternalTextures.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(mutex);
     auto& bindings = contexts[context()].bindings;
     for (auto& entry : bindings)
@@ -207,36 +209,63 @@ std::string shader(std::string source) {
     if (!names.empty()) hasExternalShaders.store(true, std::memory_order_release);
     std::string output;
     size_t copied = 0;
-    for (const auto& token : tokens) {
+    for (size_t idx = 0; idx < tokens.size(); ++idx) {
+        const auto& token = tokens[idx];
         output.append(source, copied, token.start - copied);
+        // Never rename struct fields or vector swizzles immediately following '.'.
+        const bool afterDot = idx > 0 && tokens[idx - 1].text == ".";
         if (token.text == "samplerExternalOES") output += "sampler2D";
-        else if (names.count(token.text)) output += std::string(kSamplerPrefix) + token.text;
+        else if (!afterDot && names.count(token.text)) output += std::string(kSamplerPrefix) + token.text;
         else output += token.text;
         copied = token.start + token.size;
     }
     output.append(source, copied, source.size() - copied);
     return output;
 }
-std::string uniform_name(const char* name) { return name ? std::string(kSamplerPrefix) + name : std::string(); }
+std::string uniform_name(const char* name) {
+    if (!name || !hasExternalShaders.load(std::memory_order_relaxed)) return std::string();
+    return std::string(kSamplerPrefix) + name;
+}
 void program_changed(unsigned program) {
+    if (!hasExternalShaders.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(mutex);
     for (auto& entry : contexts) entry.second.samplers.erase(program);
     revision.fetch_add(1, std::memory_order_release);
 }
-void binary_loaded() { hasExternalShaders.store(true, std::memory_order_release); }
-void use_program(unsigned) {
+void binary_loaded(unsigned program) {
+    if (program == 0) {
+        hasExternalShaders.store(true, std::memory_order_release);
+        return;
+    }
+    // Probe the loaded binary once so plain binaries do not activate per-draw external tracking.
+    std::vector<int> found = find_samplers(program);
+    if (found.empty()) return;
+    hasExternalShaders.store(true, std::memory_order_release);
+    if (void* ctx = context()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        contexts[ctx].samplers[program] = std::move(found);
+    }
+    revision.fetch_add(1, std::memory_order_release);
+}
+static void sync_program(unsigned program, bool queryCurrent) {
+    if (!hasExternalShaders.load(std::memory_order_relaxed)) return;
     currentSamplers.clear();
     seenRevision = revision.load(std::memory_order_acquire);
-    if (!hasExternalShaders.load(std::memory_order_acquire) || !context()) return;
-    currentProgram = static_cast<unsigned>(integer(0x8b8d));
+    void* ctx = nullptr;
+    if (!hasExternalShaders.load(std::memory_order_acquire) || !(ctx = context())) {
+        currentProgram = 0;
+        return;
+    }
+    currentProgram = queryCurrent ? static_cast<unsigned>(integer(0x8b8d)) : program;
     if (!currentProgram) return;
     std::lock_guard<std::mutex> lock(mutex);
-    auto& state = contexts[context()];
+    auto& state = contexts[ctx];
     auto it = state.samplers.find(currentProgram);
     if (it == state.samplers.end()) it = state.samplers.emplace(currentProgram, find_samplers(currentProgram)).first;
     currentSamplers = it->second;
 }
-void context_changed() { use_program(0); }
+void use_program(unsigned program) { sync_program(program, false); }
+void context_changed() { sync_program(0, true); }
 void context_destroyed(void* value) {
     std::lock_guard<std::mutex> lock(mutex);
     contexts.erase(value);
@@ -244,6 +273,14 @@ void context_destroyed(void* value) {
         entry.second.attached = false;
         entry.second.owner = nullptr;
     }
+    revision.fetch_add(1, std::memory_order_release);
+}
+void reset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    textures.clear();
+    contexts.clear();
+    hasExternalShaders.store(false, std::memory_order_release);
+    hasExternalTextures.store(false, std::memory_order_release);
     revision.fetch_add(1, std::memory_order_release);
 }
 void active_uniform(int capacity, int* length, unsigned* type, char* name) {
@@ -255,7 +292,8 @@ void active_uniform(int capacity, int* length, unsigned* type, char* name) {
 }
 
 DrawScope::DrawScope() {
-    if (seenRevision != revision.load(std::memory_order_acquire)) use_program(0);
+    if (!hasExternalShaders.load(std::memory_order_relaxed)) return;
+    if (seenRevision != revision.load(std::memory_order_acquire)) sync_program(0, true);
     if (currentSamplers.empty()) return;
     std::unordered_map<int, unsigned> bindings;
     {
@@ -276,15 +314,18 @@ DrawScope::DrawScope() {
         saved_.emplace_back(0x84c0 + unit, static_cast<unsigned>(integer(0x8069)));
         bind2d(bindings[0x84c0 + unit]);
     }
+    restored_ = !saved_.empty();
     active(active_);
 }
 DrawScope::~DrawScope() {
+    if (!restored_) return;
     for (auto entry : saved_) { active(entry.first); bind2d(entry.second); }
-    if (!saved_.empty()) active(active_);
+    active(active_);
 }
 }
 
 extern "C" void kudroid_surface_texture_create(int id, unsigned texture) {
+    kudroid::surface_texture::hasExternalTextures.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(kudroid::surface_texture::mutex);
     kudroid::surface_texture::textures[id].name = texture;
     static std::atomic<int> logs{0};

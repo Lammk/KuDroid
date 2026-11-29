@@ -36,6 +36,15 @@ public class Date {
         return (int) (time ^ (time >>> 32));
     }
 
+    public java.time.Instant toInstant() {
+        return java.time.Instant.ofEpochMilli(time);
+    }
+
+    public static Date from(java.time.Instant instant) {
+        if (instant == null) throw new NullPointerException();
+        return new Date(instant.toEpochMilli());
+    }
+
     public String toString() {
         return "Date(" + time + ")";
     }

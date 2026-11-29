@@ -132,6 +132,7 @@ add_library(kudroid_core STATIC
     src/ElfAliasStore.cpp
     src/ExecMemory.cpp
     src/elf_x18.cpp
+    src/elf_tls.cpp
     src/elf_syscalls.cpp
     src/library_manager.cpp
     src/FlutterRuntime.cpp
@@ -191,6 +192,7 @@ add_library(kudroid_core STATIC
     # KuART — micro ART: load DEX directly, without going through dex2jar/JVM.
     src/KuArtRuntime.cpp
     src/kuart/DexHeap.cpp
+    src/kuart/ObjectSpace.cpp
     src/kuart/DexClass.cpp
     src/kuart/DexClassLinker.cpp
     src/kuart/DexFrame.cpp
@@ -199,6 +201,7 @@ add_library(kudroid_core STATIC
     src/kuart/DexJniEnv.cpp
     src/kuart/DexJniFunctions.cpp
     src/kuart/jni_trampoline.S
+    src/kuart/gc_spill.S
     src/kuart/DexReflect.cpp
     src/kuart/LibCore.cpp
     src/kuart/LibMemory.cpp
@@ -226,6 +229,9 @@ add_library(kudroid_core STATIC
     src/platform/CpuInfo.cpp
     src/kuart/OatFile.cpp
     src/kuart/VmLock.cpp
+    src/kuart/GcThreads.cpp
+    src/kuart/GcMarker.cpp
+    src/kuart/GcCollector.cpp
     src/framework/PermissionManager.cpp
     src/debug/Log.cpp
     src/debug/FrameWalk.cpp
@@ -1137,6 +1143,9 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"
     target_link_libraries(test_native_window_geometry PRIVATE kudroid_core)
     add_executable(test_process_maps tests/test_process_maps.cpp)
     target_link_libraries(test_process_maps PRIVATE kudroid_core)
+    add_executable(test_dlsym_capabilities tests/test_dlsym_capabilities.cpp)
+    target_link_libraries(test_dlsym_capabilities PRIVATE kudroid_core Threads::Threads)
+    target_include_directories(test_dlsym_capabilities PRIVATE include)
     add_executable(test_raw_syscalls tests/test_raw_syscalls.cpp src/elf_syscalls.cpp src/abi/SocketAbi.cpp)
     target_include_directories(test_raw_syscalls PRIVATE include)
     add_executable(test_java_only_launch tests/test_java_only_launch.cpp)
@@ -1147,6 +1156,8 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"
     target_include_directories(test_native_callbacks PRIVATE include)
     add_executable(test_es31_compat tests/test_es31_compat.cpp src/platform/Es31Compat.cpp)
     target_include_directories(test_es31_compat PRIVATE include)
+    add_executable(test_elf_tls tests/test_elf_tls.cpp src/elf_tls.cpp)
+    target_include_directories(test_elf_tls PRIVATE include)
     add_executable(test_egl_capabilities tests/test_egl_capabilities.cpp)
     target_include_directories(test_egl_capabilities PRIVATE third_party/ANGLE/include)
     target_link_libraries(test_egl_capabilities PRIVATE kudroid_core)
@@ -1208,9 +1219,39 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"
     add_executable(test_interpreter_entry_lock tests/test_interpreter_entry_lock.cpp)
     target_link_libraries(test_interpreter_entry_lock PRIVATE kudroid_core art_dex)
     target_include_directories(test_interpreter_entry_lock PRIVATE include)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jit_coverage.cpp")
+        add_executable(test_jit_coverage tests/test_jit_coverage.cpp)
+        target_link_libraries(test_jit_coverage PRIVATE kudroid_core art_dex)
+        target_include_directories(test_jit_coverage PRIVATE include)
+    endif()
     add_executable(test_dex_heap_concurrent tests/test_dex_heap_concurrent.cpp src/kuart/DexHeap.cpp)
     target_include_directories(test_dex_heap_concurrent PRIVATE include)
     target_link_libraries(test_dex_heap_concurrent PRIVATE Threads::Threads)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_object_space.cpp")
+        add_executable(test_object_space tests/test_object_space.cpp src/kuart/ObjectSpace.cpp)
+        target_include_directories(test_object_space PRIVATE include)
+        target_link_libraries(test_object_space PRIVATE Threads::Threads)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_heap_walk.cpp")
+        add_executable(test_heap_walk tests/test_heap_walk.cpp)
+        target_link_libraries(test_heap_walk PRIVATE kudroid_core art_dex)
+        target_include_directories(test_heap_walk PRIVATE include)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jni_global_refs.cpp")
+        add_executable(test_jni_global_refs tests/test_jni_global_refs.cpp)
+        target_link_libraries(test_jni_global_refs PRIVATE kudroid_core art_dex)
+        target_include_directories(test_jni_global_refs PRIVATE include)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gc_mark.cpp")
+        add_executable(test_gc_mark tests/test_gc_mark.cpp)
+        target_link_libraries(test_gc_mark PRIVATE kudroid_core art_dex Threads::Threads)
+        target_include_directories(test_gc_mark PRIVATE include)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gc_threads.cpp")
+        add_executable(test_gc_threads tests/test_gc_threads.cpp)
+        target_link_libraries(test_gc_threads PRIVATE kudroid_core art_dex Threads::Threads)
+        target_include_directories(test_gc_threads PRIVATE include)
+    endif()
     add_executable(test_kuart_android_tls kuart-tests/test_kuart_android_tls.cpp)
     target_link_libraries(test_kuart_android_tls PRIVATE kudroid_core art_dex)
     target_include_directories(test_kuart_android_tls PRIVATE include)

@@ -327,35 +327,74 @@ final class ViewAttributes {
 
     static boolean onTouchEvent(View hostView, MotionEvent event) {
         if (event == null) return false;
-        final int action = event.getAction();
+        final boolean clickable = hostView.mClickable || hostView.mLongClickable || hostView.mContextClickable;
+        final int action = event.getActionMasked();
+        if (!hostView.mEnabled) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                hostView.cancelLongPressRunnable();
+                hostView.setPressed(false);
+            }
+            return clickable;
+        }
+        if (!clickable) return false;
+
+        final float x = event.getX();
+        final float y = event.getY();
+        final float slop = 24f;
+        final boolean inside = x >= -slop && x < hostView.getWidth() + slop
+                && y >= -slop && y < hostView.getHeight() + slop;
+
         if (action == MotionEvent.ACTION_DOWN) {
             hostView.mTouchDownTime = android.os.SystemClock.uptimeMillis();
             hostView.mLongClickFired = false;
-            return hostView.mClickable || hostView.mLongClickable;
+            hostView.drawableHotspotChanged(x, y);
+            hostView.setPressed(true);
+            if (hostView.mLongClickable) {
+                hostView.scheduleLongPressRunnable();
+            }
+            return true;
         }
         if (action == MotionEvent.ACTION_MOVE) {
-            if (!hostView.mLongClickFired && hostView.mOnLongClickListener != null && hostView.mTouchDownTime > 0 &&
-                android.os.SystemClock.uptimeMillis() - hostView.mTouchDownTime >= View.LONG_PRESS_TIMEOUT) {
+            hostView.drawableHotspotChanged(x, y);
+            if (!inside) {
+                hostView.cancelLongPressRunnable();
+                if (hostView.mPressed) {
+                    hostView.setPressed(false);
+                }
+            } else if (!hostView.mLongClickFired && hostView.mLongClickable
+                    && hostView.mTouchDownTime > 0
+                    && android.os.SystemClock.uptimeMillis() - hostView.mTouchDownTime >= View.LONG_PRESS_TIMEOUT) {
+                hostView.cancelLongPressRunnable();
                 hostView.mLongClickFired = true;
-                return hostView.performLongClick();
+                hostView.performLongClick();
             }
-            return hostView.mClickable || hostView.mLongClickable;
+            return true;
         }
         if (action == MotionEvent.ACTION_UP) {
+            hostView.cancelLongPressRunnable();
+            final boolean wasPressed = hostView.mPressed;
             final long held = hostView.mTouchDownTime > 0
                     ? android.os.SystemClock.uptimeMillis() - hostView.mTouchDownTime : 0;
             hostView.mTouchDownTime = 0;
-            if (hostView.mLongClickFired) return true;
-            if (hostView.mOnLongClickListener != null && held >= View.LONG_PRESS_TIMEOUT) {
-                return hostView.performLongClick();
+            if (wasPressed) {
+                hostView.setPressed(false);
+                if (!hostView.mLongClickFired) {
+                    if (hostView.mLongClickable && held >= View.LONG_PRESS_TIMEOUT
+                            && hostView.performLongClick()) {
+                        return true;
+                    }
+                    hostView.performClick();
+                }
             }
-            if (hostView.mOnClickListener != null) {
-                hostView.performClick();
-                return true;
-            }
-            return hostView.mLongClickable;
+            return true;
         }
-        return hostView.mClickable || hostView.mLongClickable;
+        if (action == MotionEvent.ACTION_CANCEL) {
+            hostView.cancelLongPressRunnable();
+            hostView.setPressed(false);
+            hostView.mTouchDownTime = 0;
+            return true;
+        }
+        return true;
     }
 
     static boolean performClick(View hostView) {

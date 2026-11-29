@@ -10,6 +10,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <chrono>
@@ -34,6 +35,7 @@
 #include "kudroid/kuart/DexClassLinker.h"
 #include "kudroid/kuart/DexJniEnv.h"
 #include "kudroid/kuart/DexReflect.h"
+#include "kudroid/kuart/GcCollector.h"
 #include "kudroid/kuart/Interpreter.h"
 #include "kudroid/kuart/LibCore.h"
 #include "kudroid/kuart/OatFile.h"
@@ -51,6 +53,7 @@ using kudroid::kuart::DexObject;
 using kudroid::kuart::DexReflect;
 using kudroid::kuart::DexValue;
 using kudroid::kuart::Interpreter;
+namespace GcCollector = kudroid::kuart::GcCollector;
 
 struct Runtime {
     DexClassLinker linker;
@@ -80,6 +83,7 @@ Runtime* g_rt = nullptr;
 std::atomic<bool> g_surfaceChangePending{false};
 std::atomic<int> g_pendingDarkMode{-1};
 std::atomic<bool> g_memoryWarningPending{false};
+std::atomic<bool> g_guestLooperActive{false};
 std::mutex g_mtx;
 std::string g_current_app_dir;
 void (*g_log_cb)(const char*) = nullptr;
@@ -177,10 +181,9 @@ bool IsSystemOrSdkClass(const std::string& descriptor) {
     return false;
 }
 
-// Call a static method of android/app/ActivityThread.
-bool CallActivityThreadStatic(const char* name, const char* signature,
-                              const DexValue* args, size_t num_args) {
-    kudroid::kuart::VmLockGuard guard;
+// Call a static method of android/app/ActivityThread with the VM lock held.
+bool CallActivityThreadStaticLocked(const char* name, const char* signature,
+                                    const DexValue* args, size_t num_args) {
     if (g_rt == nullptr || !g_rt->ready) return false;
     DexClass* at = g_rt->linker.FindClass("Landroid/app/ActivityThread;");
     if (at == nullptr) {
@@ -206,6 +209,12 @@ bool CallActivityThreadStatic(const char* name, const char* signature,
         return false;
     }
     return true;
+}
+
+bool CallActivityThreadStatic(const char* name, const char* signature,
+                              const DexValue* args, size_t num_args) {
+    kudroid::kuart::VmLockGuard guard;
+    return CallActivityThreadStaticLocked(name, signature, args, num_args);
 }
 
 // Drain pending touch on the calling thread. Invoked from MessageQueue.next()
@@ -244,6 +253,14 @@ bool EnsureTouchBuffers(int count) {
     DexArray* xs = g_rt->linker.AllocArray(floatArray, slots);
     DexArray* ys = g_rt->linker.AllocArray(floatArray, slots);
     if (ids == nullptr || xs == nullptr || ys == nullptr) return false;
+    // The buffers outlive every Java frame, so each is held by a global reference.
+    DexJniEnv* jni = g_rt->jni.get();
+    if (jni != nullptr) {
+        for (DexArray* buffer : {ids, xs, ys}) jni->AddGlobalRef(buffer);
+        for (DexArray* buffer : {g_touchIdBuf, g_touchXBuf, g_touchYBuf}) {
+            if (buffer != nullptr) jni->DeleteGlobalRef(reinterpret_cast<jobject>(buffer));
+        }
+    }
     g_touchIdBuf = ids;
     g_touchXBuf = xs;
     g_touchYBuf = ys;
@@ -300,6 +317,8 @@ extern "C" void kuart_network_drain_pending(void) {
 }
 
 extern "C" int kuart_touch_drain_pending(void) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return 0;
     auto& queue = TouchQueue();
     int drained = 0;
@@ -421,6 +440,8 @@ extern "C" void kuart_media_drain_pending(void) {
 }
 
 extern "C" void kuart_webview_drain_pending(void) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (!g_rt || !g_rt->ready) return;
     kudroid::WebViewEvent event;
     while (kudroid::webview_take(&event)) {
@@ -453,14 +474,21 @@ extern "C" void kuart_set_missing_class_log_path(const char* path) {
 }
 
 extern "C" int kuart_init(const char* app_dir) {
-    std::unique_lock<std::mutex> lock(g_mtx);
     const std::string requested_dir = (app_dir != nullptr) ? app_dir : "";
-    while (g_rt != nullptr && g_rt->ready) {
-        if (requested_dir.empty() || requested_dir == g_current_app_dir) {
-            return 1;
+    std::optional<kudroid::kuart::VmLockGuard> vm_lock;
+    std::unique_lock<std::mutex> lock(g_mtx);
+    for (;;) {
+        if (g_rt != nullptr && g_rt->ready) {
+            if (requested_dir.empty() || requested_dir == g_current_app_dir) return 1;
+            lock.unlock();
+            vm_lock.reset();
+            kuart_shutdown();
+        } else {
+            if (vm_lock) break;
+            // Match shutdown's lock order.
+            lock.unlock();
+            vm_lock.emplace();
         }
-        lock.unlock();
-        kuart_shutdown();
         lock.lock();
     }
 
@@ -584,6 +612,7 @@ extern "C" int kuart_init(const char* app_dir) {
         rt->interpreter->set_oat_profile(&rt->oat);
     }
 
+    GcCollector::Configure(&rt->linker, rt->jni.get(), GcCollector::ConfigFromEnvironment());
     rt->ready = true;
     // Fault isolation is per-app: stale tids/counts/names from the previous
     // app misclassify (fail-closed budget exhaustion, false-critical on
@@ -615,6 +644,7 @@ extern "C" void kuart_shutdown(void) {
     kudroid::kuart::VmLockGuard guard;
     std::lock_guard<std::mutex> lock(g_mtx);
     if (g_rt != nullptr) {
+        GcCollector::Detach(&g_rt->linker);
         kudroid::kuart::LibCoreDiscardFrameCallbacks(g_rt->interpreter.get());
     }
     if (g_rt != nullptr && !g_rt->oat_path.empty() && !g_rt->oat.empty()) {
@@ -629,8 +659,16 @@ extern "C" void kuart_shutdown(void) {
                     kudroid::kuart::Interpreter::jit_entries()));
         }
     }
+    if (g_rt != nullptr) {
+        // Clear the calling thread's JNI roots before freeing the heap.
+        g_rt->jni->vm()->DetachCurrentThread();
+    }
     delete g_rt;
     g_rt = nullptr;
+    // The touch buffers belonged to the heap just freed.
+    g_touchIdBuf = nullptr;
+    g_touchXBuf = nullptr;
+    g_touchYBuf = nullptr;
     g_memoryWarningPending.store(false, std::memory_order_release);
     g_current_app_dir.clear();
     // ResolveMethod's stub cache is keyed by DexClass* of the dead heap:
@@ -733,6 +771,8 @@ extern "C" void kuart_register_component_meta_data(const char* component_name,
                                                   const char* const* keys,
                                                   const char* const* values,
                                                   int count) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
 
     DexArray* keyArr = NewStringArray(keys, count);
@@ -760,6 +800,8 @@ extern "C" void kuart_register_component_meta_data_typed(const char* component_n
                                                         const char* const* keys,
                                                         const char* const* values,
                                                         const int* types, int count) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     if (count < 0 || (count > 0 && types == nullptr)) {
         SetError("kuart_register_component_meta_data_typed: invalid type array");
@@ -789,6 +831,8 @@ extern "C" void kuart_register_component_meta_data_typed(const char* component_n
 extern "C" void kuart_register_package_with_state(const char* package_name,
                                        const char* const* activities,
                                        int activity_count, int application_enabled) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
 
     DexArray* actArr = NewStringArray(activities, activity_count);
@@ -815,6 +859,8 @@ extern "C" void kuart_register_package(const char* package_name, const char* con
 
 extern "C" void kuart_register_service(const char* name, int enabled, int exported,
                                       const char* permission) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     DexObject* service = reinterpret_cast<DexObject*>(g_rt->linker.NewString(name ? name : ""));
     DexObject* required = reinterpret_cast<DexObject*>(g_rt->linker.NewString(permission ? permission : ""));
@@ -825,6 +871,8 @@ extern "C" void kuart_register_service(const char* name, int enabled, int export
 }
 
 extern "C" void kuart_register_package_process(const char* process_name) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     const DexValue argument = DexValue::Ref(reinterpret_cast<DexObject*>(
         g_rt->linker.NewString(process_name ? process_name : "")));
@@ -835,6 +883,8 @@ extern "C" void kuart_register_package_process(const char* process_name) {
 extern "C" void kuart_register_provider(const char* name, const char* authorities, const char* process_name,
                                        int init_order, int enabled, int exported, int grant_uri_permissions,
                                        int direct_boot_aware, const char* read_permission, const char* write_permission) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     const auto string = [](const char* value) {
         return DexValue::Ref(reinterpret_cast<DexObject*>(g_rt->linker.NewString(value ? value : "")));
@@ -851,6 +901,8 @@ extern "C" void kuart_register_provider(const char* name, const char* authoritie
 extern "C" void kuart_register_service_intent_filter(const char* name, const char* const* actions,
                                                     int action_count, const char* const* categories,
                                                     int category_count, int priority, int has_data) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     DexArray* actionArray = NewStringArray(actions, action_count);
     DexArray* categoryArray = NewStringArray(categories, category_count);
@@ -868,6 +920,8 @@ extern "C" void kuart_register_service_intent_filter(const char* name, const cha
 }
 
 extern "C" void kuart_register_theme(const char* component_name, unsigned int resource_id) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     DexObject* component = reinterpret_cast<DexObject*>(g_rt->linker.NewString(
             component_name != nullptr ? component_name : ""));
@@ -884,6 +938,8 @@ extern "C" void kuart_register_package_info(const char* package_name, int versio
                                             const char* version_name,
                                             long long first_install_ms,
                                             long long last_update_ms) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     DexObject* pkg = reinterpret_cast<DexObject*>(
         g_rt->linker.NewString(package_name != nullptr ? package_name : ""));
@@ -903,6 +959,7 @@ extern "C" void kuart_register_package_info(const char* package_name, int versio
 extern "C" int kuart_launch_app(const char* package_name, const char* component_factory,
                                 const char* app_class, const char* activity_name,
                                 const char* const* extra_candidates, int extra_count) {
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) {
         SetError("kuart_launch_app: runtime not init yet");
         return 0;
@@ -923,7 +980,7 @@ extern "C" int kuart_launch_app(const char* package_name, const char* component_
     // the Java side never has to null-check before calling isEmpty().
     const int kHeader = 3;
     const int total = kHeader + 1 + (extra_candidates != nullptr ? extra_count : 0);
-    auto* args_array = g_rt->linker.AllocArray(string_array, total);
+    DexArray* args_array = g_rt->linker.AllocArray(string_array, total);
     if (args_array == nullptr) {
         SetError("args array could not be allocated");
         return 0;
@@ -951,11 +1008,14 @@ extern "C" int kuart_launch_app(const char* package_name, const char* component_
     // activity lifecycle and player callbacks all run here, so a fault on it
     // is app-fatal while a worker fault is not.
     kudroid_note_guest_ui_thread();
+    kudroid::kuart::SetVmLockUiThread();
     // Touch is delivered by the Looper thread itself now (MessageQueue drains
     // the native queue via nativeDrainInput), so there is no worker to start.
     TouchQueue().reset(true);
+    g_guestLooperActive.store(true, std::memory_order_release);
     const DexValue arg = DexValue::Ref(args_array);
-    const int ok = CallActivityThreadStatic("main", "([Ljava/lang/String;)V", &arg, 1) ? 1 : 0;
+    const int ok = CallActivityThreadStaticLocked("main", "([Ljava/lang/String;)V", &arg, 1) ? 1 : 0;
+    g_guestLooperActive.store(false, std::memory_order_release);
     TouchQueue().reset(false);
     kudroid::native_phase("activity-thread-main-exit");
     return ok;
@@ -965,11 +1025,6 @@ extern "C" int kuart_launch_activity(const char* activity_name,
                                      const char* const* extra_candidates, int extra_count) {
     return kuart_launch_app(nullptr, nullptr, nullptr, activity_name, extra_candidates,
                             extra_count);
-}
-
-extern "C" void kuart_send_lifecycle_event(int event_type) {
-    const DexValue args[2] = {DexValue::Int(event_type), DexValue::Ref(nullptr)};
-    CallActivityThreadStatic("postLifecycleEvent", "(ILjava/lang/String;)V", args, 2);
 }
 
 extern "C" void kuart_post_touch_event(int action, float x, float y, int pointerCount) {
@@ -1002,7 +1057,7 @@ extern "C" void kuart_post_touch_event_ex(int action, int pointerCount, const in
 namespace {
 
 struct HostEvent {
-    enum Kind { kText, kBackspace, kPermission, kKey } kind;
+    enum Kind { kText, kBackspace, kBack, kPermission, kKey, kLifecycle } kind;
     int code = 0;
     std::string first;
     std::string second;
@@ -1024,6 +1079,16 @@ void PushHostEvent(HostEvent event) {
 
 }  // namespace
 
+extern "C" void kuart_send_lifecycle_event(int event_type) {
+    if (g_guestLooperActive.load(std::memory_order_acquire) &&
+        !kudroid::kuart::IsVmLockUiThread()) {
+        PushHostEvent({HostEvent::kLifecycle, event_type, {}, {}});
+        return;
+    }
+    const DexValue args[2] = {DexValue::Int(event_type), DexValue::Ref(nullptr)};
+    CallActivityThreadStatic("postLifecycleEvent", "(ILjava/lang/String;)V", args, 2);
+}
+
 extern "C" void kuart_dispatch_text_input(const char* utf8) {
     if (utf8 == nullptr || utf8[0] == '\0') return;
     PushHostEvent({HostEvent::kText, 0, utf8, std::string()});
@@ -1031,6 +1096,10 @@ extern "C" void kuart_dispatch_text_input(const char* utf8) {
 
 extern "C" void kuart_dispatch_delete_backward(void) {
     PushHostEvent({HostEvent::kBackspace, 0, std::string(), std::string()});
+}
+
+extern "C" void kuart_dispatch_back(void) {
+    PushHostEvent({HostEvent::kBack, 0, std::string(), std::string()});
 }
 
 extern "C" void kuart_dispatch_key_event(int action, int keyCode, int64_t downTimeNanos, int64_t eventTimeNanos) {
@@ -1048,6 +1117,8 @@ extern "C" void kuart_dispatch_permission_result(int requestCode, const char* pe
 }
 
 extern "C" void kuart_host_events_drain(void) {
+    // Objects built here are created and handed to Java under the VM lock.
+    kudroid::kuart::VmLockGuard vm_lock;
     if (g_rt == nullptr || !g_rt->ready) return;
     std::vector<HostEvent> events;
     {
@@ -1071,6 +1142,9 @@ extern "C" void kuart_host_events_drain(void) {
             case HostEvent::kBackspace:
                 CallActivityThreadStatic("postDeleteBackward", "()V", nullptr, 0);
                 break;
+            case HostEvent::kBack:
+                CallActivityThreadStatic("postBack", "()V", nullptr, 0);
+                break;
             case HostEvent::kPermission: {
                 const DexValue args[3] = {
                     DexValue::Int(event.code),
@@ -1081,6 +1155,11 @@ extern "C" void kuart_host_events_drain(void) {
                 };
                 CallActivityThreadStatic("postPermissionResult",
                                          "(ILjava/lang/String;Ljava/lang/String;)V", args, 3);
+                break;
+            }
+            case HostEvent::kLifecycle: {
+                const DexValue args[2] = {DexValue::Int(event.code), DexValue::Ref(nullptr)};
+                CallActivityThreadStatic("postLifecycleEvent", "(ILjava/lang/String;)V", args, 2);
                 break;
             }
         }
@@ -1120,6 +1199,10 @@ extern "C" void kuart_save_thread_state(size_t out_state[KUART_THREAD_STATE_WORD
     out_state[0] = state.depth;
     out_state[1] = state.frames;
     out_state[2] = static_cast<size_t>(state.vm_lock_depth);
+    out_state[3] = state.libcore_depth;
+    out_state[4] = state.unsafe_releases;
+    out_state[5] = state.handles;
+    out_state[6] = state.suspended_libcore;
 }
 
 extern "C" void kuart_restore_thread_state(const size_t state[KUART_THREAD_STATE_WORDS]) {
@@ -1128,6 +1211,10 @@ extern "C" void kuart_restore_thread_state(const size_t state[KUART_THREAD_STATE
     restored.depth = state[0];
     restored.frames = state[1];
     restored.vm_lock_depth = static_cast<int>(state[2]);
+    restored.libcore_depth = static_cast<uint32_t>(state[3]);
+    restored.unsafe_releases = static_cast<uint32_t>(state[4]);
+    restored.handles = state[5];
+    restored.suspended_libcore = static_cast<uint32_t>(state[6]);
     Interpreter::RestoreThreadState(restored);
 }
 

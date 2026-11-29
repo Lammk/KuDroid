@@ -184,15 +184,32 @@ extern "C" int bionic_close(int fd) {
         }
     }
 #endif
-    // Drop ashmem prot/region entries; fake fds also need munmap.
+    // Drop ashmem prot/region entries; fake fds also need munmap outside the lock.
     {
-        std::lock_guard<std::mutex> lock(g_ashmem_mtx);
-        const bool is_fake = g_ashmem_region.find(fd) != g_ashmem_region.end();
-        if (is_fake) {
-            ashmem_forget(fd);
-            return 0; // fake fd is not a real fd — do not close it.
+        void* ashmemRegion = nullptr;
+        size_t ashmemSize = 0;
+        bool isFake = false;
+        {
+            std::lock_guard<std::mutex> lock(g_ashmem_mtx);
+            g_ashmem_prot.erase(fd);
+            auto it = g_ashmem_region.find(fd);
+            if (it != g_ashmem_region.end()) {
+                isFake = true;
+                ashmemRegion = it->second;
+                auto szIt = g_ashmem_size.find(fd);
+                if (szIt != g_ashmem_size.end()) {
+                    ashmemSize = szIt->second;
+                    g_ashmem_size.erase(szIt);
+                }
+                g_ashmem_region.erase(it);
+            }
         }
-        g_ashmem_prot.erase(fd);
+        if (isFake) {
+            if (ashmemRegion && ashmemSize > 0) {
+                ::munmap(ashmemRegion, ashmemSize);
+            }
+            return 0; // fake fd is not a real host fd
+        }
     }
     {
         // Fake inotify/signalfd fd — close the real socket.

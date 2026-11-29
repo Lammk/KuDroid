@@ -11,8 +11,8 @@ bool Invoke_android_graphics_Bitmap(Interpreter* interp, const char* name, const
         std::fill(data, data + pixels->length, args[1].i);
         return true;
     }
-    if (std::strcmp(name, "nativeFillRect") == 0) {
-        // (int[] pixels, int stride, int left, int top, int right, int bottom, int color);
+    if (std::strcmp(name, "nativeFillRect") == 0 || std::strcmp(name, "nativeShadeRect") == 0) {
+        // (int[] pixels, int stride, int left, int top, int right, int bottom, ...);
         // the Java caller has already clipped the rectangle to the bitmap.
         if (num_args < 7) return false;
         auto* pixels = reinterpret_cast<DexArray*>(args[0].l);
@@ -28,7 +28,40 @@ bool Invoke_android_graphics_Bitmap(Interpreter* interp, const char* name, const
             return true;
         }
         auto* data = reinterpret_cast<int32_t*>(pixels->Data());
+        if (name[6] == 'S') {
+            // (..., int mode, int kind, float[] params, int[] colors, float[] stops, int[] texels,
+            //  int texWidth, int texHeight, int tiles, int alpha, int filterColor, int filterMode)
+            if (num_args < 18) return false;
+            ShaderSpec spec;
+            if (!ReadShaderSpec(args[7].i, reinterpret_cast<DexArray*>(args[8].l),
+                                reinterpret_cast<DexArray*>(args[9].l), reinterpret_cast<DexArray*>(args[10].l),
+                                reinterpret_cast<DexArray*>(args[11].l), args[12].i, args[13].i, args[14].i,
+                                &spec)) {
+                return true;
+            }
+            const int mode = args[6].i < 0 ? 3 : args[6].i;
+            const int alpha = args[15].i, filterMode = args[17].i;
+            const uint32_t filterColor = static_cast<uint32_t>(args[16].i);
+            for (int32_t y = top; y < bottom; ++y) {
+                uint32_t* row = reinterpret_cast<uint32_t*>(data) + static_cast<int64_t>(y) * stride;
+                for (int32_t x = left; x < right; ++x) {
+                    const uint32_t src = ModulatePixelAlpha(
+                        FilterPixelColor(EvaluateShader(spec, x + 0.5, y + 0.5), filterColor, filterMode), alpha);
+                    row[x] = (mode == 3 && (src >> 24) == 255) ? src : FilterPixelColor(row[x], src, mode);
+                }
+            }
+            return true;
+        }
         const uint32_t color = static_cast<uint32_t>(args[6].i);
+        const int mode = num_args >= 8 && args[7].i >= 0 ? args[7].i : 3;
+        if (mode != 3) {
+            // Porter-Duff modes other than source-over, limited to the rectangle as on Android.
+            for (int32_t y = top; y < bottom; ++y) {
+                uint32_t* row = reinterpret_cast<uint32_t*>(data) + static_cast<int64_t>(y) * stride;
+                for (int32_t x = left; x < right; ++x) row[x] = FilterPixelColor(row[x], color, mode);
+            }
+            return true;
+        }
         const uint32_t sa = color >> 24;
         if (sa == 0) return true;
         for (int32_t y = top; y < bottom; ++y) {
@@ -218,27 +251,13 @@ struct JavaFrameCallback {
 std::mutex g_java_frame_mutex;
 std::vector<JavaFrameCallback*> g_java_frame_contexts;
 
-// Drops the callback's global ref once the last queued context naming it is gone.
-// add/remove is refcounted implicitly by scanning the live context list: the same
-// Java object may be posted more than once, and deleting its ref while another copy
-// is still queued would break JNI reachability for that copy.
-void FrameCallbackReleaseGlobalRef(Interpreter* interp, DexObject* callback) {
-    if (interp == nullptr || callback == nullptr) return;
-    bool still_queued = false;
-    {
-        std::lock_guard<std::mutex> lock(g_java_frame_mutex);
-        for (JavaFrameCallback* c : g_java_frame_contexts) {
-            if (c->callback == callback || c->choreographer == callback) {
-                still_queued = true;
-                break;
-            }
-        }
-    }
-    if (!still_queued && interp->jni_env() != nullptr) {
-        // AsHandle()/AsObject() are identity casts in DexJniEnv; AddGlobalRef inserted
-        // this DexObject*, so the same pointer erases it.
-        interp->jni_env()->DeleteGlobalRef(reinterpret_cast<jobject>(callback));
-    }
+// Each context owns one strong global ref on its callback and one on its Choreographer;
+// global refs are counted, so a callback posted twice stays held until both are released.
+void FrameCallbackReleaseRefs(const JavaFrameCallback* ctx) {
+    if (ctx == nullptr || ctx->interp == nullptr || ctx->interp->jni_env() == nullptr) return;
+    DexJniEnv* jni = ctx->interp->jni_env();
+    jni->DeleteGlobalRef(reinterpret_cast<jobject>(ctx->callback));
+    jni->DeleteGlobalRef(reinterpret_cast<jobject>(ctx->choreographer));
 }
 
 // Invoked by the pacer - either on the guest thread that polled its looper, or on the
@@ -247,6 +266,9 @@ void FrameCallbackReleaseGlobalRef(Interpreter* interp, DexObject* callback) {
 void JavaFrameCallbackTrampoline(int64_t frame_time_ns, void* data) {
     auto* ctx = static_cast<JavaFrameCallback*>(data);
     if (ctx == nullptr) return;
+#if defined(__APPLE__)
+    ScopedLibCoreAutoreleasePool pool;
+#endif
     VmLockGuard guard;
 
     Interpreter* interp = ctx->interp;
@@ -286,8 +308,7 @@ void JavaFrameCallbackTrampoline(int64_t frame_time_ns, void* data) {
             }
         }
     }
-    FrameCallbackReleaseGlobalRef(interp, callback);
-    FrameCallbackReleaseGlobalRef(interp, ctx->choreographer);
+    FrameCallbackReleaseRefs(ctx);
     delete ctx;
 }
 
@@ -316,10 +337,22 @@ bool Invoke_android_view_Choreographer(Interpreter* interp, const char* name,
             g_java_frame_contexts.push_back(ctx);
         }
         const int64_t delay_ms = args[2].j;
-        kudroid::frame_pacer_post(
-            kudroid::frame_pacer_instance_for_this_thread(),
-            reinterpret_cast<void*>(&JavaFrameCallbackTrampoline), ctx,
-            delay_ms > 0 ? static_cast<uint64_t>(delay_ms) * 1000000ull : 0);
+        if (!kudroid::frame_pacer_post_checked(
+                kudroid::frame_pacer_instance_for_this_thread(),
+                reinterpret_cast<void*>(&JavaFrameCallbackTrampoline), ctx,
+                delay_ms > 0 ? static_cast<uint64_t>(delay_ms) * 1000000ull : 0)) {
+            {
+                std::lock_guard<std::mutex> lock(g_java_frame_mutex);
+                for (size_t i = g_java_frame_contexts.size(); i-- > 0;) {
+                    if (g_java_frame_contexts[i] == ctx) {
+                        g_java_frame_contexts.erase(g_java_frame_contexts.begin() + static_cast<long>(i));
+                        break;
+                    }
+                }
+            }
+            FrameCallbackReleaseRefs(ctx);
+            delete ctx;
+        }
         return true;
     }
     if (std::strcmp(name, "nativeRemoveFrameCallback") == 0) {
@@ -343,16 +376,12 @@ bool Invoke_android_view_Choreographer(Interpreter* interp, const char* name,
             // Only free the context once the pacer has agreed it no longer holds it.
             // A context the pacer had already dequeued is about to be freed by the
             // trampoline, and deleting it here as well would be a double free.
+            // A context the pacer already dequeued is released by its trampoline.
             if (kudroid::frame_pacer_remove(
                     reinterpret_cast<void*>(&JavaFrameCallbackTrampoline), ctx) > 0) {
-                FrameCallbackReleaseGlobalRef(interp, ctx->choreographer);
+                FrameCallbackReleaseRefs(ctx);
                 delete ctx;
             }
-        }
-        // All contexts for this object are gone (either deleted above or now owned by
-        // the trampoline, which releases too); drop the ref if no copy remains queued.
-        if (!matches.empty()) {
-            FrameCallbackReleaseGlobalRef(interp, callback);
         }
         return true;
     }
@@ -635,7 +664,8 @@ bool Invoke_kudroid_memory(Interpreter* /*interp*/, const char* name,
         return true;
     }
 
-    // Heap figures use the process budget; keep total + free == max.
+    // Heap figures use the process budget; preserve 0 <= freeMemory <= totalMemory <= maxMemory
+    // so totalMemory - freeMemory equals the non-negative resident footprint.
     if (std::strcmp(name, "maxMemory") == 0) {
         const kudroid::SystemMemory mem = kudroid::query_android_memory();
         const uint64_t ceiling = mem.process_available_bytes > 0
@@ -646,18 +676,21 @@ bool Invoke_kudroid_memory(Interpreter* /*interp*/, const char* name,
     }
     if (std::strcmp(name, "totalMemory") == 0) {
         const kudroid::SystemMemory mem = kudroid::query_android_memory();
-        // What the process has taken so far.
-        uint64_t taken = mem.process_resident_bytes;
-        if (taken == 0) taken = mem.total_bytes - mem.available_bytes;
-        *result = DexValue::Long(static_cast<int64_t>(taken));
+        const uint64_t ceiling = mem.process_available_bytes > 0
+                                     ? mem.process_resident_bytes + mem.process_available_bytes
+                                     : mem.total_bytes;
+        *result = DexValue::Long(static_cast<int64_t>(ceiling));
         return true;
     }
     if (std::strcmp(name, "freeMemory") == 0) {
         const kudroid::SystemMemory mem = kudroid::query_android_memory();
+        const uint64_t ceiling = mem.process_available_bytes > 0
+                                     ? mem.process_resident_bytes + mem.process_available_bytes
+                                     : mem.total_bytes;
         const uint64_t free_bytes = mem.process_available_bytes > 0
                                         ? mem.process_available_bytes
                                         : mem.available_bytes;
-        *result = DexValue::Long(static_cast<int64_t>(free_bytes));
+        *result = DexValue::Long(static_cast<int64_t>(std::min(free_bytes, ceiling)));
         return true;
     }
     if (std::strcmp(name, "availableProcessors") == 0) {

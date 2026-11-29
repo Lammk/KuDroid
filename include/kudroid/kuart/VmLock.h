@@ -48,8 +48,38 @@ private:
     int depth_;
 };
 
+// A VmLockRelease for a blocking wait that holds no object pointer the collector cannot
+// see (only objects reachable from frames, JNI references or registered roots). While it
+// is released the thread counts as being at a safepoint even inside a LibCore native, so a
+// thread parked in wait/park/sleep or a looper poll does not hold collections off.
+class VmLockSafeRelease {
+public:
+    VmLockSafeRelease();
+    ~VmLockSafeRelease();
+    VmLockSafeRelease(const VmLockSafeRelease&) = delete;
+    VmLockSafeRelease& operator=(const VmLockSafeRelease&) = delete;
+
+private:
+    int depth_;
+    uint32_t saved_libcore_depth_;
+};
+
 // How many times this thread currently holds the VM lock.
 int VmLockDepth();
+
+// Mark the calling thread as the primary UI thread for lock handoff priority.
+void SetVmLockUiThread();
+bool IsVmLockUiThread();
+
+// True when another thread is waiting for the VM lock (or UI thread wants priority).
+bool VmLockShouldYield();
+
+// Cooperatively hand off the VM lock to a waiting thread when held at depth 1.
+void VmLockYield();
+
+// Address of a 32-bit word that is non-zero while some thread waits for the VM lock.
+// Compiled code polls it at loop back-edges; it is never written through this pointer.
+const void* VmLockWaitersWord();
 
 // Release the VM lock down to `depth`, for a caller that left the interpreter
 // without unwinding the C++ stack.
@@ -88,6 +118,10 @@ bool Wait(DexObject* obj, int64_t millis, int32_t nanos, DexObject* thread = nul
 void Interrupt(DexObject* thread);
 
 bool Notify(DexObject* obj, bool all);
+
+// Objects the monitor tables refer to: every monitor with queued entrants or waiters and
+// the Thread object of every waiting thread.
+void VisitRoots(void (*visit)(DexObject*, void*), void* context);
 
 }  // namespace Monitor
 

@@ -47,6 +47,9 @@ public:
 // Java array: length + inline elements (primitives or DexObject*).
 class DexArray : public DexObject {
 public:
+    // Byte offset of `length` from the object start, read by compiled code.
+    static constexpr uint32_t kLengthOffset = 20;
+
     int32_t length = 0;
 
     uint8_t* Data() { return reinterpret_cast<uint8_t*>(this) + sizeof(DexArray); }

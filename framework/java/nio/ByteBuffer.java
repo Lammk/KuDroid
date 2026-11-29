@@ -43,19 +43,27 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
         return this;
     }
 
+    public abstract ByteBuffer slice();
+    public abstract ByteBuffer duplicate();
+    public abstract ByteBuffer asReadOnlyBuffer();
+    public abstract ByteBuffer compact();
     public abstract byte get();
     public abstract ByteBuffer put(byte b);
     public abstract byte get(int index);
     public abstract ByteBuffer put(int index, byte b);
 
-    private long readNumber(int index, int bytes) {
+    private long readNumber(int index, int bytes, ByteOrder bo) {
         if (index < 0 || index > limit() - bytes) throw new IndexOutOfBoundsException();
         long value = 0;
         for (int i = 0; i < bytes; i++) {
-            int at = order == ByteOrder.BIG_ENDIAN ? index + i : index + bytes - 1 - i;
+            int at = bo == ByteOrder.BIG_ENDIAN ? index + i : index + bytes - 1 - i;
             value = (value << 8) | (get(at) & 255L);
         }
         return value;
+    }
+
+    private long readNumber(int index, int bytes) {
+        return readNumber(index, bytes, order);
     }
 
     private long readNumber(int bytes) {
@@ -78,14 +86,18 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
     public double getDouble(int index) { return Double.longBitsToDouble(getLong(index)); }
     public double getDouble() { return Double.longBitsToDouble(getLong()); }
 
-    private ByteBuffer writeNumber(int index, long value, int bytes) {
+    private ByteBuffer writeNumber(int index, long value, int bytes, ByteOrder bo) {
         if (isReadOnly()) throw new ReadOnlyBufferException();
         if (index < 0 || index > limit() - bytes) throw new IndexOutOfBoundsException();
         for (int i = 0; i < bytes; i++) {
-            int at = order == ByteOrder.BIG_ENDIAN ? index + bytes - 1 - i : index + i;
+            int at = bo == ByteOrder.BIG_ENDIAN ? index + bytes - 1 - i : index + i;
             put(at, (byte) (value >>> (i * 8)));
         }
         return this;
+    }
+
+    private ByteBuffer writeNumber(int index, long value, int bytes) {
+        return writeNumber(index, value, bytes, order);
     }
 
     private ByteBuffer writeNumber(long value, int bytes) {
@@ -111,7 +123,7 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
     public ByteBuffer putDouble(double value) { return putLong(Double.doubleToRawLongBits(value)); }
 
     public ByteBuffer get(byte[] dst, int offset, int length) {
-        if (offset < 0 || length < 0 || offset + length > dst.length) throw new IndexOutOfBoundsException();
+        if (offset < 0 || length < 0 || offset > dst.length - length) throw new IndexOutOfBoundsException();
         if (length > remaining()) throw new BufferUnderflowException();
         for (int i = 0; i < length; i++) {
             dst[offset + i] = get();
@@ -123,8 +135,20 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
         return get(dst, 0, dst.length);
     }
 
+    public ByteBuffer put(ByteBuffer src) {
+        if (src == this) throw new IllegalArgumentException("src == this");
+        if (isReadOnly()) throw new ReadOnlyBufferException();
+        int n = src.remaining();
+        if (n > remaining()) throw new BufferOverflowException();
+        for (int i = 0; i < n; i++) {
+            put(src.get());
+        }
+        return this;
+    }
+
     public ByteBuffer put(byte[] src, int offset, int length) {
-        if (offset < 0 || length < 0 || offset + length > src.length) throw new IndexOutOfBoundsException();
+        if (offset < 0 || length < 0 || offset > src.length - length) throw new IndexOutOfBoundsException();
+        if (isReadOnly()) throw new ReadOnlyBufferException();
         if (length > remaining()) throw new BufferOverflowException();
         for (int i = 0; i < length; i++) {
             put(src[offset + i]);
@@ -152,6 +176,44 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
         return (hb != null) && !isReadOnly;
     }
 
+    public CharBuffer asCharBuffer() {
+        return new ByteBufferAsCharBuffer(this.slice(), order, isReadOnly());
+    }
+
+    public ShortBuffer asShortBuffer() {
+        return new ByteBufferAsShortBuffer(this.slice(), order, isReadOnly());
+    }
+
+    public IntBuffer asIntBuffer() {
+        return new ByteBufferAsIntBuffer(this.slice(), order, isReadOnly());
+    }
+
+    public FloatBuffer asFloatBuffer() {
+        return new ByteBufferAsFloatBuffer(this.slice(), order, isReadOnly());
+    }
+
+    @Override
+    public boolean equals(Object ob) {
+        if (this == ob) return true;
+        if (!(ob instanceof ByteBuffer)) return false;
+        ByteBuffer that = (ByteBuffer) ob;
+        int n = remaining();
+        if (n != that.remaining()) return false;
+        for (int i = 0, p = position(), q = that.position(); i < n; i++, p++, q++) {
+            if (get(p) != that.get(q)) return false;
+        }
+        return true;
+    }
+
+    @Override
+    public int hashCode() {
+        int h = 1;
+        for (int i = limit() - 1, p = position(); i >= p; i--) {
+            h = 31 * h + get(i);
+        }
+        return h;
+    }
+
     @Override
     public int compareTo(ByteBuffer that) {
         int n = this.position() + Math.min(this.remaining(), that.remaining());
@@ -160,5 +222,313 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
             if (cmp != 0) return cmp;
         }
         return this.remaining() - that.remaining();
+    }
+
+    private static final class ByteBufferAsCharBuffer extends CharBuffer {
+        private final ByteBuffer bb;
+        private final ByteOrder viewOrder;
+
+        ByteBufferAsCharBuffer(ByteBuffer bb, ByteOrder order, boolean readOnly) {
+            super(bb.address, bb.capacity() >> 1, null, 0, readOnly);
+            this.bb = bb;
+            this.viewOrder = order;
+        }
+
+        @Override public boolean isDirect() { return bb.isDirect(); }
+        @Override public ByteOrder order() { return viewOrder; }
+
+        @Override public CharBuffer slice() {
+            ByteBuffer sub = bb.duplicate();
+            sub.position(position() << 1);
+            sub.limit(limit() << 1);
+            return new ByteBufferAsCharBuffer(sub.slice(), viewOrder, isReadOnly);
+        }
+
+        @Override public CharBuffer duplicate() {
+            ByteBufferAsCharBuffer copy = new ByteBufferAsCharBuffer(bb, viewOrder, isReadOnly);
+            copy.limit(limit());
+            copy.position(position());
+            copy.mark = mark;
+            return copy;
+        }
+
+        @Override public CharBuffer asReadOnlyBuffer() {
+            ByteBufferAsCharBuffer copy = new ByteBufferAsCharBuffer(bb, viewOrder, true);
+            copy.limit(limit());
+            copy.position(position());
+            copy.mark = mark;
+            return copy;
+        }
+
+        @Override public char get() {
+            if (!hasRemaining()) throw new BufferUnderflowException();
+            char c = get(position());
+            position(position() + 1);
+            return c;
+        }
+
+        @Override public char get(int index) {
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            return (char) bb.readNumber(index << 1, 2, viewOrder);
+        }
+
+        @Override public CharBuffer put(char c) {
+            if (isReadOnly) throw new ReadOnlyBufferException();
+            if (!hasRemaining()) throw new BufferOverflowException();
+            put(position(), c);
+            position(position() + 1);
+            return this;
+        }
+
+        @Override public CharBuffer put(int index, char c) {
+            if (isReadOnly) throw new ReadOnlyBufferException();
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            bb.writeNumber(index << 1, c, 2, viewOrder);
+            return this;
+        }
+
+        @Override public CharBuffer compact() {
+            if (isReadOnly) throw new ReadOnlyBufferException();
+            int rem = remaining();
+            int pos = position();
+            for (int i = 0; i < rem; i++) put(i, get(pos + i));
+            position(rem);
+            limit(capacity());
+            mark = -1;
+            return this;
+        }
+
+        @Override public CharBuffer subSequence(int start, int end) {
+            if (start < 0 || end < start || end > remaining()) throw new IndexOutOfBoundsException();
+            ByteBufferAsCharBuffer copy = new ByteBufferAsCharBuffer(bb, viewOrder, isReadOnly);
+            copy.limit(position() + end);
+            copy.position(position() + start);
+            return copy;
+        }
+    }
+
+    private static final class ByteBufferAsShortBuffer extends ShortBuffer {
+        private final ByteBuffer bb;
+        private final ByteOrder viewOrder;
+        private final boolean readOnly;
+
+        ByteBufferAsShortBuffer(ByteBuffer bb, ByteOrder order, boolean readOnly) {
+            super(bb.address, bb.capacity() >> 1, null, 0);
+            this.bb = bb;
+            this.viewOrder = order;
+            this.readOnly = readOnly;
+        }
+
+        @Override public boolean isDirect() { return bb.isDirect(); }
+        @Override public boolean isReadOnly() { return readOnly; }
+
+        @Override public short get() {
+            if (!hasRemaining()) throw new BufferUnderflowException();
+            short v = get(position());
+            position(position() + 1);
+            return v;
+        }
+
+        @Override public short get(int index) {
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            return (short) bb.readNumber(index << 1, 2, viewOrder);
+        }
+
+        @Override public ShortBuffer put(short s) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (!hasRemaining()) throw new BufferOverflowException();
+            put(position(), s);
+            position(position() + 1);
+            return this;
+        }
+
+        @Override public ShortBuffer put(int index, short s) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            bb.writeNumber(index << 1, s, 2, viewOrder);
+            return this;
+        }
+
+        @Override public ShortBuffer get(short[] dst, int dstOffset, int len) {
+            if (len > remaining()) throw new BufferUnderflowException();
+            for (int i = 0; i < len; i++) dst[dstOffset + i] = get();
+            return this;
+        }
+
+        @Override public ShortBuffer get(short[] dst) { return get(dst, 0, dst.length); }
+
+        @Override public ShortBuffer put(short[] src, int srcOffset, int len) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (len > remaining()) throw new BufferOverflowException();
+            for (int i = 0; i < len; i++) put(src[srcOffset + i]);
+            return this;
+        }
+
+        @Override public ShortBuffer put(short[] src) { return put(src, 0, src.length); }
+
+        @Override public ShortBuffer slice() {
+            ByteBuffer sub = bb.duplicate();
+            sub.position(position() << 1);
+            sub.limit(limit() << 1);
+            return new ByteBufferAsShortBuffer(sub.slice(), viewOrder, readOnly);
+        }
+
+        @Override public ShortBuffer duplicate() {
+            ByteBufferAsShortBuffer copy = new ByteBufferAsShortBuffer(bb, viewOrder, readOnly);
+            copy.limit(limit());
+            copy.position(position());
+            copy.mark = mark;
+            return copy;
+        }
+    }
+
+    private static final class ByteBufferAsIntBuffer extends IntBuffer {
+        private final ByteBuffer bb;
+        private final ByteOrder viewOrder;
+        private final boolean readOnly;
+
+        ByteBufferAsIntBuffer(ByteBuffer bb, ByteOrder order, boolean readOnly) {
+            super(bb.address, bb.capacity() >> 2, null, 0);
+            this.bb = bb;
+            this.viewOrder = order;
+            this.readOnly = readOnly;
+        }
+
+        @Override public boolean isDirect() { return bb.isDirect(); }
+        @Override public boolean isReadOnly() { return readOnly; }
+
+        @Override public int get() {
+            if (!hasRemaining()) throw new BufferUnderflowException();
+            int v = get(position());
+            position(position() + 1);
+            return v;
+        }
+
+        @Override public int get(int index) {
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            return (int) bb.readNumber(index << 2, 4, viewOrder);
+        }
+
+        @Override public IntBuffer put(int value) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (!hasRemaining()) throw new BufferOverflowException();
+            put(position(), value);
+            position(position() + 1);
+            return this;
+        }
+
+        @Override public IntBuffer put(int index, int value) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            bb.writeNumber(index << 2, value, 4, viewOrder);
+            return this;
+        }
+
+        @Override public IntBuffer get(int[] dst, int dstOffset, int len) {
+            if (len > remaining()) throw new BufferUnderflowException();
+            for (int i = 0; i < len; i++) dst[dstOffset + i] = get();
+            return this;
+        }
+
+        @Override public IntBuffer get(int[] dst) { return get(dst, 0, dst.length); }
+
+        @Override public IntBuffer put(int[] src, int srcOffset, int len) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (len > remaining()) throw new BufferOverflowException();
+            for (int i = 0; i < len; i++) put(src[srcOffset + i]);
+            return this;
+        }
+
+        @Override public IntBuffer put(int[] src) { return put(src, 0, src.length); }
+
+        @Override public IntBuffer slice() {
+            ByteBuffer sub = bb.duplicate();
+            sub.position(position() << 2);
+            sub.limit(limit() << 2);
+            return new ByteBufferAsIntBuffer(sub.slice(), viewOrder, readOnly);
+        }
+
+        @Override public IntBuffer duplicate() {
+            ByteBufferAsIntBuffer copy = new ByteBufferAsIntBuffer(bb, viewOrder, readOnly);
+            copy.limit(limit());
+            copy.position(position());
+            copy.mark = mark;
+            return copy;
+        }
+    }
+
+    private static final class ByteBufferAsFloatBuffer extends FloatBuffer {
+        private final ByteBuffer bb;
+        private final ByteOrder viewOrder;
+        private final boolean readOnly;
+
+        ByteBufferAsFloatBuffer(ByteBuffer bb, ByteOrder order, boolean readOnly) {
+            super(bb.address, bb.capacity() >> 2, null, 0);
+            this.bb = bb;
+            this.viewOrder = order;
+            this.readOnly = readOnly;
+        }
+
+        @Override public boolean isDirect() { return bb.isDirect(); }
+        @Override public boolean isReadOnly() { return readOnly; }
+
+        @Override public float get() {
+            if (!hasRemaining()) throw new BufferUnderflowException();
+            float v = get(position());
+            position(position() + 1);
+            return v;
+        }
+
+        @Override public float get(int index) {
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            return Float.intBitsToFloat((int) bb.readNumber(index << 2, 4, viewOrder));
+        }
+
+        @Override public FloatBuffer put(float value) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (!hasRemaining()) throw new BufferOverflowException();
+            put(position(), value);
+            position(position() + 1);
+            return this;
+        }
+
+        @Override public FloatBuffer put(int index, float value) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (index < 0 || index >= limit()) throw new IndexOutOfBoundsException();
+            bb.writeNumber(index << 2, Float.floatToRawIntBits(value), 4, viewOrder);
+            return this;
+        }
+
+        @Override public FloatBuffer get(float[] dst, int dstOffset, int len) {
+            if (len > remaining()) throw new BufferUnderflowException();
+            for (int i = 0; i < len; i++) dst[dstOffset + i] = get();
+            return this;
+        }
+
+        @Override public FloatBuffer get(float[] dst) { return get(dst, 0, dst.length); }
+
+        @Override public FloatBuffer put(float[] src, int srcOffset, int len) {
+            if (readOnly) throw new ReadOnlyBufferException();
+            if (len > remaining()) throw new BufferOverflowException();
+            for (int i = 0; i < len; i++) put(src[srcOffset + i]);
+            return this;
+        }
+
+        @Override public FloatBuffer put(float[] src) { return put(src, 0, src.length); }
+
+        @Override public FloatBuffer slice() {
+            ByteBuffer sub = bb.duplicate();
+            sub.position(position() << 2);
+            sub.limit(limit() << 2);
+            return new ByteBufferAsFloatBuffer(sub.slice(), viewOrder, readOnly);
+        }
+
+        @Override public FloatBuffer duplicate() {
+            ByteBufferAsFloatBuffer copy = new ByteBufferAsFloatBuffer(bb, viewOrder, readOnly);
+            copy.limit(limit());
+            copy.position(position());
+            copy.mark = mark;
+            return copy;
+        }
     }
 }

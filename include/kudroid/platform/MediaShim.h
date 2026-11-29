@@ -7,6 +7,7 @@ extern "C" {
 // taken by the main Looper, which tells the Java texture. Returns 0 when none are left.
 void kudroid_media_frame_post(int textureId, long long timestampNs);
 int kudroid_media_frame_take(int* textureId, long long* timestampNs);
+void kudroid_media_frames_reset(void);
 }
 
 namespace kudroid {

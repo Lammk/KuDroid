@@ -387,6 +387,10 @@ struct ResourceBag : ResourceQualifiers {
     std::map<uint32_t, ResourceScalar> attributes;
 };
 
+struct ResourceArrayBag : ResourceQualifiers {
+    std::vector<ResourceScalar> items;
+};
+
 ResourceQualifiers ReadQualifiers(const uint8_t* config, size_t size) {
     ResourceQualifiers result;
     result.locale = ReadLocale(config, size);
@@ -482,6 +486,8 @@ struct ResourceTable {
     std::unordered_map<std::string, uint32_t> identifiers;
     std::string defaultPackage;
     std::unordered_map<uint32_t, std::vector<ResourceBag>> bags;
+    std::unordered_map<uint32_t, std::vector<ResourceBag>> plurals;
+    std::unordered_map<uint32_t, std::vector<ResourceArrayBag>> arrays;
     // id -> "package:type/entry", built from `identifiers` on first use.
     mutable std::once_flag reverseOnce;
     mutable std::unordered_map<uint32_t, std::string> reverseNames;
@@ -580,6 +586,10 @@ bool ParseTypeChunk(const std::vector<uint8_t>& bytes, size_t base, size_t packa
             ResourceBag bag;
             static_cast<ResourceQualifiers&>(bag) = qualifiers;
             bag.parent = U32(bytes.data() + entry + 8);
+            ResourceArrayBag arrayBag;
+            static_cast<ResourceQualifiers&>(arrayBag) = qualifiers;
+            const bool isArray = (typeNames[typeNameIndex] == "array");
+            if (isArray) arrayBag.items.reserve(mapCount);
             bool valid = true;
             for (uint32_t mapIndex = 0; mapIndex < mapCount; ++mapIndex) {
                 const size_t mapOffset = mapStart + static_cast<size_t>(mapIndex) * 12u;
@@ -602,10 +612,24 @@ bool ParseTypeChunk(const std::vector<uint8_t>& bytes, size_t base, size_t packa
                     }
                     scalar.text = globalStrings[scalar.data];
                 }
-                bag.attributes[U32(bytes.data() + mapOffset)] = std::move(scalar);
+                if (isArray) {
+                    arrayBag.items.push_back(std::move(scalar));
+                } else {
+                    bag.attributes[U32(bytes.data() + mapOffset)] = std::move(scalar);
+                }
             }
             if (valid && typeNames[typeNameIndex] == "style") {
                 table->bags[id].push_back(std::move(bag));
+                const std::string suffix = ":" + typeNames[typeNameIndex] + "/" + keyNames[keyIndex];
+                table->identifiers[packageName + suffix] = id;
+                table->identifiers["*" + suffix] = id;
+            } else if (valid && typeNames[typeNameIndex] == "plurals") {
+                table->plurals[id].push_back(std::move(bag));
+                const std::string suffix = ":" + typeNames[typeNameIndex] + "/" + keyNames[keyIndex];
+                table->identifiers[packageName + suffix] = id;
+                table->identifiers["*" + suffix] = id;
+            } else if (valid && isArray) {
+                table->arrays[id].push_back(std::move(arrayBag));
                 const std::string suffix = ":" + typeNames[typeNameIndex] + "/" + keyNames[keyIndex];
                 table->identifiers[packageName + suffix] = id;
                 table->identifiers["*" + suffix] = id;
@@ -1001,6 +1025,159 @@ bool resource_get_style(uint32_t id, const ResourceStyleConfig& config,
         for (const auto& attribute : (*bag)->attributes) (*attributes)[attribute.first] = attribute.second;
     }
     return true;
+}
+
+bool resource_get_array(uint32_t id, const ResourceStyleConfig& config,
+                        std::vector<ResourceScalar>* items) {
+    if (items == nullptr || id == 0) return false;
+    const auto table = LoadTable();
+    if (!table) return false;
+    std::set<uint32_t> seen;
+    while (id != 0 && seen.insert(id).second && seen.size() <= 16) {
+        const auto found = table->arrays.find(id);
+        if (found != table->arrays.end()) {
+            const ResourceArrayBag* best = nullptr;
+            for (const ResourceArrayBag& bag : found->second) {
+                if (QualifiersMatch(bag, config) &&
+                    (best == nullptr || QualifiersBetter(bag, *best, config))) {
+                    best = &bag;
+                }
+            }
+            if (best == nullptr && !found->second.empty()) best = &found->second.front();
+            if (best == nullptr) return false;
+            items->clear();
+            items->reserve(best->items.size());
+            for (const ResourceScalar& raw : best->items) {
+                if (raw.type == kTypeReference && raw.data != 0) {
+                    ResourceScalar resolved;
+                    if (GetResourceValue(raw.data, config.locale, &config, true, &resolved)) {
+                        items->push_back(std::move(resolved));
+                        continue;
+                    }
+                    ResourceScalar ref = raw;
+                    ref.resource_id = raw.data;
+                    items->push_back(std::move(ref));
+                } else {
+                    items->push_back(raw);
+                }
+            }
+            return true;
+        }
+        const ResourceValue* alias = table->select(id, config);
+        if (alias != nullptr && alias->type == kTypeReference && alias->data != 0) {
+            id = alias->data;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+namespace {
+// Standard AOSP ResTable_map plural quantity keys.
+constexpr uint32_t kPluralOther = 0x01000004u;
+constexpr uint32_t kPluralZero  = 0x01000005u;
+constexpr uint32_t kPluralOne   = 0x01000006u;
+constexpr uint32_t kPluralTwo   = 0x01000007u;
+constexpr uint32_t kPluralFew   = 0x01000008u;
+constexpr uint32_t kPluralMany  = 0x01000009u;
+
+uint32_t PluralCategoryKey(int quantity, const std::string& locale) {
+    const std::string norm = NormalizeLocale(locale);
+    const size_t sep = norm.find('_');
+    const std::string lang = sep == std::string::npos ? norm : norm.substr(0, sep);
+    const uint64_t n = quantity < 0
+        ? static_cast<uint64_t>(-static_cast<int64_t>(quantity))
+        : static_cast<uint64_t>(quantity);
+    if (lang == "vi" || lang == "zh" || lang == "ja" || lang == "ko" ||
+        lang == "th" || lang == "id" || lang == "in" || lang == "ms" ||
+        lang == "tr" || lang == "lo" || lang == "km" || lang == "my") {
+        return kPluralOther;
+    }
+    if (lang == "ar") {
+        if (n == 0) return kPluralZero;
+        if (n == 1) return kPluralOne;
+        if (n == 2) return kPluralTwo;
+        const uint64_t mod100 = n % 100;
+        if (mod100 >= 3 && mod100 <= 10) return kPluralFew;
+        if (mod100 >= 11 && mod100 <= 99) return kPluralMany;
+        return kPluralOther;
+    }
+    if (lang == "fr" || lang == "pt" || lang == "hi" || lang == "bn" ||
+        lang == "fa" || lang == "gu" || lang == "kn" || lang == "mr") {
+        return (n == 0 || n == 1) ? kPluralOne : kPluralOther;
+    }
+    if (lang == "ru" || lang == "uk" || lang == "hr" || lang == "sr" ||
+        lang == "bs" || lang == "be") {
+        const uint64_t mod10 = n % 10;
+        const uint64_t mod100 = n % 100;
+        if (mod10 == 1 && mod100 != 11) return kPluralOne;
+        if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return kPluralFew;
+        return kPluralMany;
+    }
+    if (lang == "pl") {
+        const uint64_t mod10 = n % 10;
+        const uint64_t mod100 = n % 100;
+        if (n == 1) return kPluralOne;
+        if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return kPluralFew;
+        return kPluralMany;
+    }
+    if (lang == "cs" || lang == "sk") {
+        if (n == 1) return kPluralOne;
+        if (n >= 2 && n <= 4) return kPluralFew;
+        return kPluralOther;
+    }
+    return n == 1 ? kPluralOne : kPluralOther;
+}
+}  // namespace
+
+bool resource_get_plural(uint32_t id, int quantity, const ResourceStyleConfig& config,
+                         std::string* value) {
+    if (value == nullptr || id == 0) return false;
+    const auto table = LoadTable();
+    if (!table) return false;
+    std::set<uint32_t> seen;
+    while (id != 0 && seen.insert(id).second && seen.size() <= 16) {
+        const auto found = table->plurals.find(id);
+        if (found != table->plurals.end()) {
+            const ResourceBag* best = nullptr;
+            for (const ResourceBag& bag : found->second) {
+                if (QualifiersMatch(bag, config) &&
+                    (best == nullptr || QualifiersBetter(bag, *best, config))) {
+                    best = &bag;
+                }
+            }
+            if (best == nullptr && !found->second.empty()) best = &found->second.front();
+            if (best == nullptr || best->attributes.empty()) return false;
+            const std::string& effectiveLocale =
+                !best->locale.empty() ? best->locale : config.locale;
+            const uint32_t wantedKey = PluralCategoryKey(quantity, effectiveLocale);
+            auto it = best->attributes.find(wantedKey);
+            if (it == best->attributes.end()) it = best->attributes.find(kPluralOther);
+            if (it == best->attributes.end()) it = best->attributes.begin();
+            const ResourceScalar& raw = it->second;
+            if (raw.type == kTypeString) {
+                *value = raw.text;
+                return true;
+            }
+            if (raw.type == kTypeReference && raw.data != 0) {
+                ResourceScalar resolved;
+                if (GetResourceValue(raw.data, config.locale, &config, true, &resolved) &&
+                    resolved.type == kTypeString) {
+                    *value = std::move(resolved.text);
+                    return true;
+                }
+            }
+            return false;
+        }
+        const ResourceValue* alias = table->select(id, config);
+        if (alias != nullptr && alias->type == kTypeReference && alias->data != 0) {
+            id = alias->data;
+            continue;
+        }
+        break;
+    }
+    return false;
 }
 
 // Resources.getIdentifier: the name is "[package:][type/]entry"; defType and defPackage

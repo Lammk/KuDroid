@@ -15,10 +15,10 @@ namespace log {
 
 namespace {
 std::mutex g_mtx;
-bool g_verbose = true;        // debugging real machine — enabled by default
-bool g_verbose_initialized = false;
-bool g_jni = false;           // per-JNI-call enter/exit: off by default, opt-in
-bool g_jni_initialized = false;
+std::atomic<bool> g_verbose{true};
+std::atomic<bool> g_verbose_initialized{false};
+std::atomic<bool> g_jni{false};
+std::atomic<bool> g_jni_initialized{false};
 
 bool env_verbose() {
     const char* v = std::getenv("KUDROID_LOG_VERBOSE");
@@ -28,38 +28,44 @@ bool env_verbose() {
 
 bool env_jni() {
     const char* v = std::getenv("KUDROID_LOG_JNI");
-    return v != nullptr && *v && *v != '0' && *v != 'n' && *v != 'N';
+    return v != nullptr && *v && *v != '0' && v[0] != 'n' && v[0] != 'N';
 }
 } // namespace
 
 void set_verbose(bool enabled) {
     std::lock_guard<std::mutex> lock(g_mtx);
-    g_verbose = enabled;
-    g_verbose_initialized = true;
+    g_verbose.store(enabled, std::memory_order_relaxed);
+    g_verbose_initialized.store(true, std::memory_order_release);
 }
 
 bool verbose_enabled() {
-    std::lock_guard<std::mutex> lock(g_mtx);
-    if (!g_verbose_initialized) {
-        g_verbose = env_verbose();
-        g_verbose_initialized = true;
+    if (g_verbose_initialized.load(std::memory_order_acquire)) {
+        return g_verbose.load(std::memory_order_relaxed);
     }
-    return g_verbose;
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (!g_verbose_initialized.load(std::memory_order_relaxed)) {
+        g_verbose.store(env_verbose(), std::memory_order_relaxed);
+        g_verbose_initialized.store(true, std::memory_order_release);
+    }
+    return g_verbose.load(std::memory_order_relaxed);
 }
 
 void set_jni(bool enabled) {
     std::lock_guard<std::mutex> lock(g_mtx);
-    g_jni = enabled;
-    g_jni_initialized = true;
+    g_jni.store(enabled, std::memory_order_relaxed);
+    g_jni_initialized.store(true, std::memory_order_release);
 }
 
 bool jni_enabled() {
-    std::lock_guard<std::mutex> lock(g_mtx);
-    if (!g_jni_initialized) {
-        g_jni = env_jni();
-        g_jni_initialized = true;
+    if (g_jni_initialized.load(std::memory_order_acquire)) {
+        return g_jni.load(std::memory_order_relaxed);
     }
-    return g_jni;
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (!g_jni_initialized.load(std::memory_order_relaxed)) {
+        g_jni.store(env_jni(), std::memory_order_relaxed);
+        g_jni_initialized.store(true, std::memory_order_release);
+    }
+    return g_jni.load(std::memory_order_relaxed);
 }
 
 bool trace_hot() {

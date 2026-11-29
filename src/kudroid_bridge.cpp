@@ -14,6 +14,8 @@
 #include "bridge/BridgeShared.h"
 #include "bridge/CrashHandling.h"
 #include "kudroid/KuArtRuntime.h"
+#include "kudroid/kuart/DexHeap.h"
+#include "kudroid/kuart/ObjectSpace.h"
 #include "kudroid/VFSPathRemapper.h"
 #include "kudroid/PermissionManager.h"
 #include "kudroid/Log.h"
@@ -100,11 +102,14 @@ extern "C" void kudroid_ios_diagnostic_memory(const char* phase) {
     if (kr == KERN_SUCCESS) {
         char line[768];
         snprintf(line, sizeof(line),
-                 "ios-memory phase=%s pid=%d phys_footprint=%llu resident=%llu virtual=%llu",
+                 "ios-memory phase=%s pid=%d phys_footprint=%llu resident=%llu virtual=%llu java_heap=%llu"
+                 " java_meta=%llu",
                  phase ? phase : "?", getpid(),
                  static_cast<unsigned long long>(info.phys_footprint),
                  static_cast<unsigned long long>(info.resident_size),
-                 static_cast<unsigned long long>(info.virtual_size));
+                 static_cast<unsigned long long>(info.virtual_size),
+                 static_cast<unsigned long long>(kudroid::kuart::ObjectSpace::ProcessBytes()),
+                 static_cast<unsigned long long>(kudroid::kuart::DexHeap::ProcessBytes()));
         kudroid_persistent_breadcrumb(line);
     }
 #else

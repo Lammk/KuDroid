@@ -293,6 +293,9 @@ void kudroid_dispatch_text_input(const char* utf8);
 /// relative to the cursor rather than inserting.
 void kudroid_dispatch_delete_backward(void);
 
+/// Navigation back signal (KEYCODE_BACK) delivered to the active guest activity.
+void kudroid_dispatch_back(void);
+
 
 // Expose the camera bridge declarations.
 

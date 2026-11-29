@@ -266,10 +266,13 @@ const SymbolEntry kSyscallSymbols[] = {
     // guest reads filenames out of the middle of other fields and sees garbage rather
     // than an error.
     {"readdir64", reinterpret_cast<void*>(&vfs_readdir)},
+    {"readdir_r", reinterpret_cast<void*>(&vfs_readdir_r)},
+    {"readdir64_r", reinterpret_cast<void*>(&vfs_readdir_r)},
     {"closedir", reinterpret_cast<void*>(&vfs_closedir)},
     {"readlink", reinterpret_cast<void*>(&vfs_readlink)},
     {"realpath", reinterpret_cast<void*>(&vfs_realpath)},
     {"pthread_join", reinterpret_cast<void*>(&bionic_pthread_join)},
+    {"pthread_exit", reinterpret_cast<void*>(&bionic_pthread_exit)},
     {"pthread_mutex_init", reinterpret_cast<void*>(&bionic_pthread_mutex_init)},
     {"pthread_mutex_lock", reinterpret_cast<void*>(&bionic_pthread_mutex_lock)},
     {"pthread_mutex_unlock", reinterpret_cast<void*>(&bionic_pthread_mutex_unlock)},
@@ -340,6 +343,7 @@ const SymbolEntry kSyscallSymbols[] = {
     {"dlsym", reinterpret_cast<void*>(&bionic_dlsym)},
     {"dlclose", reinterpret_cast<void*>(&bionic_dlclose)},
     {"dlerror", reinterpret_cast<void*>(&bionic_dlerror)},
+    {"dladdr", reinterpret_cast<void*>(&bionic_dladdr)},
     {"android_dlopen_ext", reinterpret_cast<void*>(&bionic_android_dlopen_ext)},
     {"__loader_dlopen", reinterpret_cast<void*>(&bionic_loader_dlopen)},
     {"__loader_android_dlopen_ext", reinterpret_cast<void*>(&bionic_loader_android_dlopen_ext)},

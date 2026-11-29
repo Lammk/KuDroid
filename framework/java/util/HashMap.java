@@ -42,15 +42,31 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, java.io.Serializable
 
     private void resize() {
         Node<K, V>[] old = table;
-        table = new Node[old.length * 2];
-        size = 0;
+        Node<K, V>[] nextTable = new Node[old.length * 2];
+        table = nextTable;
         for (int i = 0; i < old.length; i++) {
             Node<K, V> n = old[i];
             while (n != null) {
-                put(n.key, n.value);
-                n = n.next;
+                Node<K, V> next = n.next;
+                int idx = indexFor(n.hash);
+                n.next = nextTable[idx];
+                nextTable[idx] = n;
+                n = next;
             }
         }
+    }
+
+    Node<K, V> newNode(int hash, K key, V value) {
+        return new Node<K, V>(hash, key, value);
+    }
+
+    void afterNodeAccess(Node<K, V> node) {
+    }
+
+    void afterNodeInsertion(boolean evict) {
+    }
+
+    void afterNodeRemoval(Node<K, V> node) {
     }
 
     public int size() {
@@ -71,7 +87,7 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, java.io.Serializable
         return n == null ? defaultValue : n.value;
     }
 
-    private Node<K, V> findNode(Object key) {
+    Node<K, V> findNode(Object key) {
         int hash = hashOf(key);
         Node<K, V> n = table[indexFor(hash)];
         while (n != null) {
@@ -108,17 +124,19 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, java.io.Serializable
             if (n.hash == hash && (n.key == key || (key != null && key.equals(n.key)))) {
                 V old = n.value;
                 n.value = value;
+                afterNodeAccess(n);
                 return old;
             }
             n = n.next;
         }
-        Node<K, V> fresh = new Node<K, V>(hash, key, value);
+        Node<K, V> fresh = newNode(hash, key, value);
         fresh.next = table[idx];
         table[idx] = fresh;
         size++;
         if (size > table.length * 3 / 4) {
             resize();
         }
+        afterNodeInsertion(true);
         return null;
     }
 
@@ -143,12 +161,38 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, java.io.Serializable
                     prev.next = n.next;
                 }
                 size--;
+                afterNodeRemoval(n);
                 return n.value;
             }
             prev = n;
             n = n.next;
         }
         return null;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (o == this) return true;
+        if (!(o instanceof Map)) return false;
+        Map<?, ?> m = (Map<?, ?>) o;
+        if (m.size() != size()) return false;
+        for (Entry<K, V> e : entrySet()) {
+            K key = e.getKey();
+            V value = e.getValue();
+            if (value == null) {
+                if (!(m.get(key) == null && m.containsKey(key))) return false;
+            } else {
+                if (!value.equals(m.get(key))) return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public int hashCode() {
+        int h = 0;
+        for (Entry<K, V> e : entrySet()) h += e.hashCode();
+        return h;
     }
 
     public void putAll(Map<? extends K, ? extends V> m) {
@@ -223,7 +267,7 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, java.io.Serializable
         return sb.append('}').toString();
     }
 
-    private static final class Node<K, V> implements Entry<K, V> {
+    static class Node<K, V> implements Entry<K, V> {
 
         final int hash;
         final K key;

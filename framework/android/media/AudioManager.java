@@ -17,6 +17,9 @@ public class AudioManager {
     public int getStreamVolume(int streamType) { return 15; }
     public int getStreamMaxVolume(int streamType) { return 15; }
     public int getStreamMinVolume(int streamType) { return 0; }
+    public boolean isStreamMute(int streamType) { return false; }
+    public void setStreamVolume(int streamType, int index, int flags) {}
+    public void adjustStreamVolume(int streamType, int direction, int flags) {}
     public boolean isMusicActive() { return false; }
     public boolean isSpeakerphoneOn() { return true; }
     public void setSpeakerphoneOn(boolean on) {}
@@ -44,20 +47,10 @@ public class AudioManager {
     }
 
     public int requestAudioFocus(OnAudioFocusChangeListener l, int streamType, int durationHint) {
-        if (l != null) {
-            try {
-                l.onAudioFocusChange(AUDIOFOCUS_GAIN);
-            } catch (Throwable ignored) {}
-        }
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
 
     public int abandonAudioFocus(OnAudioFocusChangeListener l) {
-        if (l != null) {
-            try {
-                l.onAudioFocusChange(AUDIOFOCUS_LOSS);
-            } catch (Throwable ignored) {}
-        }
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
 
@@ -123,20 +116,10 @@ public class AudioManager {
     public void unregisterAudioDeviceCallback(AudioDeviceCallback callback) {}
 
     public int requestAudioFocus(AudioFocusRequest afr) {
-        if (afr != null && afr.getOnAudioFocusChangeListener() != null) {
-            try {
-                afr.getOnAudioFocusChangeListener().onAudioFocusChange(AUDIOFOCUS_GAIN);
-            } catch (Throwable ignored) {}
-        }
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
 
     public int abandonAudioFocusRequest(AudioFocusRequest afr) {
-        if (afr != null && afr.getOnAudioFocusChangeListener() != null) {
-            try {
-                afr.getOnAudioFocusChangeListener().onAudioFocusChange(AUDIOFOCUS_LOSS);
-            } catch (Throwable ignored) {}
-        }
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
 

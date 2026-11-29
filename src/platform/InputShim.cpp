@@ -1200,3 +1200,19 @@ const SymbolEntry* get_input_symbols(size_t* count) {
 }
 
 } // namespace
+
+extern "C" void kudroid_input_reset(void) {
+    using namespace kudroid;
+    std::lock_guard<std::mutex> lock(g_inputQueue.mtx);
+    g_inputQueue.attached.store(false, std::memory_order_release);
+    g_inputQueue.looper = nullptr;
+    g_inputQueue.events.clear();
+    for (auto* ev : g_inputQueue.inFlight) delete ev;
+    g_inputQueue.inFlight.clear();
+    g_inputQueue.signaled = false;
+    g_motionDownTime = 0;
+    if (g_inputQueue.pipeReady && g_inputQueue.wakePipe[0] >= 0) {
+        char buf[64];
+        while (::read(g_inputQueue.wakePipe[0], buf, sizeof(buf)) > 0) {}
+    }
+}

@@ -18,6 +18,9 @@ public final class Bitmap {
     private final int mHeight;
     private final int mConfig;
     private Config mApiConfig;
+    private boolean mHasAlpha = true;
+    private ColorSpace mColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
+    private int mDensity = 160;
     private int[] mPixels;
 
     // Bulk pixel work runs natively: a per-pixel Java loop costs hundreds of interpreted
@@ -26,7 +29,11 @@ public final class Bitmap {
     private static native void nativeReadPixels(int[] dst, int config, byte[] src, int srcOffset);
     private static native void nativeFill(int[] pixels, int color);
     private static native void nativeFillRect(int[] pixels, int stride, int left, int top, int right,
-                                              int bottom, int color);
+                                              int bottom, int color, int mode);
+    private static native void nativeShadeRect(int[] pixels, int stride, int left, int top, int right,
+                                               int bottom, int mode, int kind, float[] params, int[] colors,
+                                               float[] stops, int[] texels, int texWidth, int texHeight,
+                                               int tiles, int alpha, int filterColor, int filterMode);
 
     /** Shared staging buffer for copies without accessible byte arrays. */
     private static byte[] sCopyScratch = new byte[0];
@@ -46,6 +53,7 @@ public final class Bitmap {
         mConfig = config;
         mApiConfig = config == RGB_565 ? Config.RGB_565 :
                      config == ALPHA_8 ? Config.ALPHA_8 : Config.ARGB_8888;
+        mHasAlpha = config != RGB_565;
         mPixels = new int[width * height];
     }
 
@@ -72,6 +80,38 @@ public final class Bitmap {
      */
     public static Bitmap createBitmap(int width, int height, Config config) {
         return new Bitmap(width, height, config);
+    }
+
+    public static Bitmap createBitmap(int width, int height, Config config, boolean hasAlpha) {
+        return createBitmap(null, width, height, config, hasAlpha, ColorSpace.get(ColorSpace.Named.SRGB));
+    }
+
+    public static Bitmap createBitmap(int width, int height, Config config,
+                                      boolean hasAlpha, ColorSpace colorSpace) {
+        return createBitmap(null, width, height, config, hasAlpha, colorSpace);
+    }
+
+    public static Bitmap createBitmap(android.util.DisplayMetrics display,
+                                      int width, int height, Config config) {
+        return createBitmap(display, width, height, config, config != Config.RGB_565,
+                ColorSpace.get(ColorSpace.Named.SRGB));
+    }
+
+    public static Bitmap createBitmap(android.util.DisplayMetrics display,
+                                      int width, int height, Config config, boolean hasAlpha) {
+        return createBitmap(display, width, height, config, hasAlpha, ColorSpace.get(ColorSpace.Named.SRGB));
+    }
+
+    public static Bitmap createBitmap(android.util.DisplayMetrics display,
+                                      int width, int height, Config config,
+                                      boolean hasAlpha, ColorSpace colorSpace) {
+        Bitmap bm = new Bitmap(width, height, config);
+        bm.mHasAlpha = config != Config.RGB_565 && hasAlpha;
+        bm.mColorSpace = colorSpace != null ? colorSpace : ColorSpace.get(ColorSpace.Named.SRGB);
+        if (display != null && display.densityDpi > 0) {
+            bm.mDensity = display.densityDpi;
+        }
+        return bm;
     }
 
     public static Bitmap createBitmap(Bitmap source) {
@@ -223,13 +263,39 @@ public final class Bitmap {
 
     /** Fills the part of the rectangle that lies inside the bitmap. */
     void fillRect(int left, int top, int right, int bottom, int color) {
+        fillRect(left, top, right, bottom, color, -1);
+    }
+
+    /** Fills with a Porter-Duff mode; -1 is source-over. */
+    void fillRect(int left, int top, int right, int bottom, int color, int mode) {
         if (mPixels == null) throw new IllegalStateException("Bitmap is recycled");
         left = Math.max(0, left);
         top = Math.max(0, top);
         right = Math.min(mWidth, right);
         bottom = Math.min(mHeight, bottom);
         if (left >= right || top >= bottom) return;
-        nativeFillRect(mPixels, mWidth, left, top, right, bottom, color);
+        nativeFillRect(mPixels, mWidth, left, top, right, bottom, color, mode);
+    }
+
+    /** Fills with shader colours; |params| holds the geometry and the pixel-to-shader transform. */
+    void shadeRect(int left, int top, int right, int bottom, int mode, int kind, float[] params,
+                   int[] colors, float[] stops, Bitmap texture, int tiles, int alpha,
+                   int filterColor, int filterMode) {
+        if (mPixels == null) throw new IllegalStateException("Bitmap is recycled");
+        left = Math.max(0, left);
+        top = Math.max(0, top);
+        right = Math.min(mWidth, right);
+        bottom = Math.min(mHeight, bottom);
+        if (left >= right || top >= bottom) return;
+        final int[] texels = texture != null ? texture.mPixels : null;
+        nativeShadeRect(mPixels, mWidth, left, top, right, bottom, mode, kind, params, colors, stops,
+                texels, texture != null ? texture.mWidth : 0, texture != null ? texture.mHeight : 0,
+                tiles, alpha, filterColor, filterMode);
+    }
+
+    /** An ALPHA_8 bitmap is drawn as coverage of the paint colour. */
+    boolean isAlphaMask() {
+        return mApiConfig == Config.ALPHA_8;
     }
 
     public void eraseColor(int color) {
@@ -350,82 +416,43 @@ public final class Bitmap {
         }
     }
 
-    /**
-     * Pixel format.
-     *
-     * An enum on Android, and apps use the constants as values (passing them to
-     * createBitmap, comparing against getConfig()). It was an empty stub, so
-     * `Bitmap.Config.ARGB_8888` threw NoSuchFieldError. Modelled as final instances
-     * rather than a Java enum so the identity comparisons apps make still work
-     * without pulling in enum machinery.
-     */
-    public static final class Config {
-        public static final Config ALPHA_8 = new Config("ALPHA_8", 1);
-        public static final Config RGB_565 = new Config("RGB_565", 3);
-        public static final Config ARGB_4444 = new Config("ARGB_4444", 4);
-        public static final Config ARGB_8888 = new Config("ARGB_8888", 5);
-        public static final Config RGBA_F16 = new Config("RGBA_F16", 6);
-        public static final Config HARDWARE = new Config("HARDWARE", 7);
+    /** Pixel format enum matching AOSP Bitmap.Config. */
+    public enum Config {
+        ALPHA_8(1),
+        RGB_565(3),
+        ARGB_4444(4),
+        ARGB_8888(5),
+        RGBA_F16(6),
+        HARDWARE(7);
 
-        private final String mName;
-        private final int mValue;
+        final int nativeInt;
 
-        private Config(String name, int value) {
-            mName = name;
-            mValue = value;
+        Config(int ni) {
+            this.nativeInt = ni;
         }
 
-        public int nativeInt() { return mValue; }
-
-        public String name() { return mName; }
-
-        public int ordinal() { return mValue - 1; }
-
-        public static Config valueOf(String name) {
-            if (name == null) return ARGB_8888;
-            if (name.equals("ALPHA_8")) return ALPHA_8;
-            if (name.equals("RGB_565")) return RGB_565;
-            if (name.equals("ARGB_4444")) return ARGB_4444;
-            if (name.equals("RGBA_F16")) return RGBA_F16;
-            if (name.equals("HARDWARE")) return HARDWARE;
-            return ARGB_8888;
+        public int nativeInt() {
+            return nativeInt;
         }
-
-        public static Config[] values() {
-            return new Config[] { ALPHA_8, RGB_565, ARGB_4444, ARGB_8888, RGBA_F16, HARDWARE };
-        }
-
-        @Override
-        public String toString() { return mName; }
     }
 
-    /** Format for compress(); same reasoning as Config. */
-    public static final class CompressFormat {
-        public static final CompressFormat JPEG = new CompressFormat("JPEG", 0);
-        public static final CompressFormat PNG = new CompressFormat("PNG", 1);
-        public static final CompressFormat WEBP = new CompressFormat("WEBP", 2);
-        public static final CompressFormat WEBP_LOSSY = new CompressFormat("WEBP_LOSSY", 3);
-        public static final CompressFormat WEBP_LOSSLESS =
-                new CompressFormat("WEBP_LOSSLESS", 4);
+    /** Format for compress() matching AOSP Bitmap.CompressFormat. */
+    public enum CompressFormat {
+        JPEG(0),
+        PNG(1),
+        WEBP(2),
+        WEBP_LOSSY(3),
+        WEBP_LOSSLESS(4);
 
-        private final String mName;
-        private final int mValue;
+        final int nativeInt;
 
-        private CompressFormat(String name, int value) {
-            mName = name;
-            mValue = value;
+        CompressFormat(int ni) {
+            this.nativeInt = ni;
         }
 
-        public int nativeInt() { return mValue; }
-        public String name() { return mName; }
-        public int ordinal() { return mValue; }
-
-        public static CompressFormat[] values() {
-            return new CompressFormat[] { JPEG, PNG, WEBP, WEBP_LOSSY, WEBP_LOSSLESS };
+        public int nativeInt() {
+            return nativeInt;
         }
-
-        @Override
-        public String toString() { return mName; }
     }
 
     /** Android's getConfig, returning the Config instance. */
@@ -436,6 +463,65 @@ public final class Bitmap {
 
     public Config getConfig() {
         return mApiConfig;
+    }
+
+    public boolean hasAlpha() {
+        return mHasAlpha && mApiConfig != Config.RGB_565;
+    }
+
+    public void setHasAlpha(boolean hasAlpha) {
+        mHasAlpha = mApiConfig != Config.RGB_565 && hasAlpha;
+    }
+
+    public ColorSpace getColorSpace() {
+        return mColorSpace;
+    }
+
+    public void setColorSpace(ColorSpace colorSpace) {
+        if (colorSpace != null) mColorSpace = colorSpace;
+    }
+
+    public int getDensity() {
+        return mDensity;
+    }
+
+    public void setDensity(int density) {
+        mDensity = density;
+    }
+
+    public void prepareToDraw() {
+    }
+
+    /** Bytes backing the pixels: every config is stored as 32-bit pixels here. */
+    public int getAllocationByteCount() {
+        if (mPixels == null) return 0;
+        return mPixels.length * 4;
+    }
+
+    public boolean isMutable() {
+        return true;
+    }
+
+    public boolean isPremultiplied() {
+        return false;
+    }
+
+    /** Copies the pixels into a new bitmap of |config|; HARDWARE and F16 store as 8888 here. */
+    public Bitmap copy(Config config, boolean isMutable) {
+        if (mPixels == null) throw new IllegalStateException("Can't copy a recycled bitmap");
+        if (config == null) throw new NullPointerException("config");
+        Bitmap copy = new Bitmap(mWidth, mHeight, config);
+        if (config == Config.ALPHA_8) {
+            for (int i = 0; i < mPixels.length; i++) copy.mPixels[i] = mPixels[i] & 0xff000000;
+        } else if (config == Config.RGB_565) {
+            for (int i = 0; i < mPixels.length; i++) copy.mPixels[i] = mPixels[i] | 0xff000000;
+        } else {
+            System.arraycopy(mPixels, 0, copy.mPixels, 0, mPixels.length);
+        }
+        copy.mDensity = mDensity;
+        copy.mColorSpace = mColorSpace;
+        copy.mHasAlpha = config != Config.RGB_565 && mHasAlpha;
+        return copy;
     }
 
     /** Report unsupported bitmap encoding. */

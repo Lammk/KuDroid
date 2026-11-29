@@ -21,8 +21,17 @@ public:
     explicit DexFrame(const DexMethod* method)
         : method_(method),
           register_count_(method != nullptr ? method->registers_size : 0) {
-        if (register_count_ > kInlineRegisters) registers_.resize(register_count_);
+        if (register_count_ > kInlineRegisters) {
+            registers_.resize(register_count_);
+        } else {
+            // Only the method's own registers are ever read; clearing the rest of the
+            // inline array would cost more than many small methods take to run.
+            for (uint32_t i = 0; i < register_count_; ++i) inline_storage_.values[i].raw = 0;
+        }
     }
+
+    DexFrame(const DexFrame&) = delete;
+    DexFrame& operator=(const DexFrame&) = delete;
 
     const DexMethod* method() const { return method_; }
 
@@ -42,10 +51,10 @@ public:
     // interpreter share a frame: either can run at any instruction boundary and see the
     // state the other left.
     DexValue* registers() {
-        return register_count_ <= kInlineRegisters ? inline_registers_ : registers_.data();
+        return register_count_ <= kInlineRegisters ? inline_storage_.values : registers_.data();
     }
     const DexValue* registers() const {
-        return register_count_ <= kInlineRegisters ? inline_registers_ : registers_.data();
+        return register_count_ <= kInlineRegisters ? inline_storage_.values : registers_.data();
     }
 
     int32_t GetInt(uint32_t vreg) const { return Get(vreg).i; }
@@ -87,7 +96,11 @@ public:
 private:
     const DexMethod* method_ = nullptr;
     uint32_t register_count_ = 0;
-    DexValue inline_registers_[kInlineRegisters];
+    // Raw storage: the constructor clears exactly register_count_ entries.
+    union InlineRegisters {
+        DexValue values[kInlineRegisters];
+        InlineRegisters() {}
+    } inline_storage_;
     std::vector<DexValue> registers_;
     DexValue result_;
     uint32_t dex_pc_ = 0;

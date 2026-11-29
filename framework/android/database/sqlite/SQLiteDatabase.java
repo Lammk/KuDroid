@@ -19,7 +19,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * operation takes the connection lock, and a transaction keeps it until it ends, so other
  * threads wait for the writer as they do on Android.
  */
-public class SQLiteDatabase implements Closeable {
+public class SQLiteDatabase extends SQLiteClosable {
     public static final int OPEN_READWRITE = 0x00000000;
     public static final int OPEN_READONLY = 0x00000001;
     public static final int NO_LOCALIZED_COLLATORS = 0x00000010;
@@ -128,7 +128,7 @@ public class SQLiteDatabase implements Closeable {
     public boolean isInMemoryDatabase() { return ":memory:".equals(mPath); }
 
     @Override
-    public void close() {
+    protected void onAllReferencesReleased() {
         mLock.lock();
         try {
             if (mHandle != 0) {
@@ -139,9 +139,6 @@ public class SQLiteDatabase implements Closeable {
             mLock.unlock();
         }
     }
-
-    public void releaseReference() { close(); }
-    public void acquireReference() {}
 
     private void checkOpen() {
         if (mHandle == 0) throw new IllegalStateException("attempt to re-open an already-closed object: " + this);

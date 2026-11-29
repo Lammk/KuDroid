@@ -19,6 +19,7 @@ namespace kudroid {
 // Resolving a guest address to "module+offset" lives in elf_loader. Declared rather
 // than included so this file stays free of the loader's headers.
 extern "C" bool kudroid_lookup_guest_module(void* addr, char* out, std::size_t outSize);
+extern "C" bool kudroid_guest_module_contains(void* addr) __attribute__((weak));
 
 namespace {
 
@@ -161,14 +162,17 @@ const void* guest_return_address(int frames) {
 
     FrameWalker walker(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)), stack);
     const void* first = nullptr;
+    const bool lockFreeContains = (&kudroid_guest_module_contains != nullptr);
     char scratch[256];
 
     for (int i = 0; i < frames && walker.valid(); ++i) {
         uintptr_t ret = 0;
         if (!walker.return_address(&ret)) break;
         if (first == nullptr) first = reinterpret_cast<const void*>(ret);
-        if (kudroid_lookup_guest_module(reinterpret_cast<void*>(ret), scratch,
-                                        sizeof(scratch))) {
+        const bool inGuest = lockFreeContains
+            ? kudroid_guest_module_contains(reinterpret_cast<void*>(ret))
+            : kudroid_lookup_guest_module(reinterpret_cast<void*>(ret), scratch, sizeof(scratch));
+        if (inGuest) {
             return reinterpret_cast<const void*>(ret);
         }
         if (!walker.next()) break;
@@ -306,8 +310,10 @@ int blocking_wait_report_stalled(uint64_t threshold_ms) {
         // fire, or it woke and could not retake the monitor. Both are real, and both are
         // invisible if the exemption is written on the kind alone. Reaching this line at
         // all means the budget check above already passed, so the deadline is behind us.
-        if (static_cast<WaitKind>(s.kind.load(std::memory_order_relaxed)) ==
-                WaitKind::kJavaWait &&
+        const WaitKind wait_kind =
+            static_cast<WaitKind>(s.kind.load(std::memory_order_relaxed));
+        if ((wait_kind == WaitKind::kJavaWait || wait_kind == WaitKind::kLooperPoll ||
+             wait_kind == WaitKind::kEpoll) &&
             budget == 0) {
             continue;
         }
@@ -372,8 +378,10 @@ int blocking_wait_report_idle(uint64_t threshold_ms) {
         Slot& s = g_slots[i];
         if (!s.in_wait.load(std::memory_order_acquire)) continue;
         if (s.idle_reported.load(std::memory_order_relaxed)) continue;
-        if (static_cast<WaitKind>(s.kind.load(std::memory_order_relaxed)) !=
-            WaitKind::kJavaWait) {
+        const WaitKind wait_kind =
+            static_cast<WaitKind>(s.kind.load(std::memory_order_relaxed));
+        if (wait_kind != WaitKind::kJavaWait && wait_kind != WaitKind::kLooperPoll &&
+            wait_kind != WaitKind::kEpoll) {
             continue;
         }
 

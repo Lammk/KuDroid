@@ -5,7 +5,11 @@
 extern "C" void* bionic_mremap(void *old_address, size_t old_size, size_t new_size, int flags, void *new_address) {
 #ifndef __APPLE__
     // Linux host: delegate to the real syscall.
-    return ::mremap(old_address, old_size, new_size, flags, new_address);
+    void* res = ::mremap(old_address, old_size, new_size, flags, new_address);
+    if (res != MAP_FAILED) {
+        forget_standalone_mapping_overlap(reinterpret_cast<uintptr_t>(old_address), old_size);
+    }
+    return res;
 #else
     (void)new_address;
     if (kudroid::ExecMemory::GuestMemoryOverlaps(old_address, old_size)) {
@@ -21,14 +25,17 @@ extern "C" void* bionic_mremap(void *old_address, size_t old_size, size_t new_si
         if (new_ptr != MAP_FAILED) {
             // Copy only min(old,new) to avoid overflowing the new mapping.
             std::memcpy(new_ptr, old_address, std::min(old_size, new_size));
-            munmap(old_address, old_size);
+            bionic_munmap(old_address, old_size);
             return new_ptr;
         }
         errno = ENOMEM;
         return MAP_FAILED;
     }
     // Without MAYMOVE only shrinking in place succeeds; growing fails like Linux.
-    if (new_size < old_size) return old_address;
+    if (new_size < old_size) {
+        forget_standalone_mapping_overlap(reinterpret_cast<uintptr_t>(old_address), old_size);
+        return old_address;
+    }
     errno = ENOMEM;
     return MAP_FAILED;
 #endif
@@ -39,29 +46,85 @@ extern "C" void* bionic_mremap(void *old_address, size_t old_size, size_t new_si
 #define AT_RANDOM 25
 #define AT_HWCAP2 26
 
-#define HWCAP_FP (1 << 0)
-#define HWCAP_ASIMD (1 << 1)
-#define HWCAP_EVTSTRM (1 << 2)
-#define HWCAP_AES (1 << 3)
-#define HWCAP_PMULL (1 << 4)
-#define HWCAP_SHA1 (1 << 5)
-#define HWCAP_SHA2 (1 << 6)
-#define HWCAP_CRC32 (1 << 7)
+#define HWCAP_FP (1UL << 0)
+#define HWCAP_ASIMD (1UL << 1)
+#define HWCAP_EVTSTRM (1UL << 2)
+#define HWCAP_AES (1UL << 3)
+#define HWCAP_PMULL (1UL << 4)
+#define HWCAP_SHA1 (1UL << 5)
+#define HWCAP_SHA2 (1UL << 6)
+#define HWCAP_CRC32 (1UL << 7)
+#define HWCAP_ATOMICS (1UL << 8)
+#define HWCAP_FPHP (1UL << 9)
+#define HWCAP_ASIMDHP (1UL << 10)
+#define HWCAP_ASIMDRDM (1UL << 12)
+#define HWCAP_JSCVT (1UL << 13)
+#define HWCAP_FCMA (1UL << 14)
+#define HWCAP_LRCPC (1UL << 15)
+#define HWCAP_DCPOP (1UL << 16)
+#define HWCAP_SHA3 (1UL << 17)
+#define HWCAP_ASIMDDP (1UL << 20)
+#define HWCAP_SHA512 (1UL << 21)
+#define HWCAP_ASIMDFHM (1UL << 23)
+#define HWCAP_FLAGM (1UL << 27)
+
+#define HWCAP2_DCPODP (1UL << 0)
+#define HWCAP2_FLAGM2 (1UL << 7)
+#define HWCAP2_FRINT (1UL << 8)
+#define HWCAP2_I8MM (1UL << 13)
+#define HWCAP2_BF16 (1UL << 14)
 
 static const uint8_t g_kudroid_random_aux[16] = {
     0x4b, 0x75, 0x64, 0x72, 0x6f, 0x69, 0x64, 0x53,
     0x65, 0x63, 0x75, 0x72, 0x69, 0x74, 0x79, 0x21
 };
 
+#if defined(__APPLE__)
+static bool host_arm_feature(const char* name) {
+    int val = 0;
+    size_t len = sizeof(val);
+    return ::sysctlbyname(name, &val, &len, nullptr, 0) == 0 && val != 0;
+}
+#endif
+
+static std::pair<unsigned long, unsigned long> query_guest_hwcaps() {
+    static const std::pair<unsigned long, unsigned long> cached = []() -> std::pair<unsigned long, unsigned long> {
+        unsigned long hwcap = HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_AES |
+                              HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32;
+        unsigned long hwcap2 = 0;
+#if defined(__APPLE__)
+        if (host_arm_feature("hw.optional.arm.FEAT_LSE")) hwcap |= HWCAP_ATOMICS;
+        if (host_arm_feature("hw.optional.arm.FEAT_FP16")) hwcap |= HWCAP_FPHP | HWCAP_ASIMDHP;
+        if (host_arm_feature("hw.optional.arm.FEAT_RDM")) hwcap |= HWCAP_ASIMDRDM;
+        if (host_arm_feature("hw.optional.arm.FEAT_JSCVT")) hwcap |= HWCAP_JSCVT;
+        if (host_arm_feature("hw.optional.arm.FEAT_FCMA")) hwcap |= HWCAP_FCMA;
+        if (host_arm_feature("hw.optional.arm.FEAT_LRCPC")) hwcap |= HWCAP_LRCPC;
+        if (host_arm_feature("hw.optional.arm.FEAT_DPB")) hwcap |= HWCAP_DCPOP;
+        if (host_arm_feature("hw.optional.arm.FEAT_SHA3")) hwcap |= HWCAP_SHA3;
+        if (host_arm_feature("hw.optional.arm.FEAT_DotProd")) hwcap |= HWCAP_ASIMDDP;
+        if (host_arm_feature("hw.optional.arm.FEAT_SHA512")) hwcap |= HWCAP_SHA512;
+        if (host_arm_feature("hw.optional.arm.FEAT_FHM")) hwcap |= HWCAP_ASIMDFHM;
+        if (host_arm_feature("hw.optional.arm.FEAT_FlagM")) hwcap |= HWCAP_FLAGM;
+        if (host_arm_feature("hw.optional.arm.FEAT_DPB2")) hwcap2 |= HWCAP2_DCPODP;
+        if (host_arm_feature("hw.optional.arm.FEAT_FlagM2")) hwcap2 |= HWCAP2_FLAGM2;
+        if (host_arm_feature("hw.optional.arm.FEAT_FRINTTS")) hwcap2 |= HWCAP2_FRINT;
+        if (host_arm_feature("hw.optional.arm.FEAT_I8MM")) hwcap2 |= HWCAP2_I8MM;
+        if (host_arm_feature("hw.optional.arm.FEAT_BF16")) hwcap2 |= HWCAP2_BF16;
+#endif
+        return {hwcap, hwcap2};
+    }();
+    return cached;
+}
+
 extern "C" unsigned long bionic_getauxval(unsigned long type) {
     if (type == AT_HWCAP) {
-        return HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32;
+        return query_guest_hwcaps().first;
     }
     if (type == AT_HWCAP2) {
-        return 0x00000fff; // ATOMICS, FPHP, ASIMDHP, FLAGM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, SM3, SM4, ASIMDDP
+        return query_guest_hwcaps().second;
     }
     if (type == AT_PAGESZ) {
-        // Tr kch thc trang tht ca host — trnh engine read pagesize=0.
+        // Return real host page size so guest allocators never observe 0.
         long pagesize = ::sysconf(_SC_PAGESIZE);
         return pagesize > 0 ? static_cast<unsigned long>(pagesize) : 4096;
     }
@@ -159,17 +222,6 @@ static std::unordered_map<int, int> g_ashmem_prot;      // fd -> granted prot
 static std::unordered_map<int, void*> g_ashmem_region;  // fake fd -> region
 static std::unordered_map<int, size_t> g_ashmem_size;   // fake fd -> size
 static std::atomic<int> g_ashmem_fake_fd{0x40000000};   // fake fds start high to avoid real fds
-
-static void ashmem_forget(int fd) {
-    std::lock_guard<std::mutex> lock(g_ashmem_mtx);
-    g_ashmem_prot.erase(fd);
-    auto it = g_ashmem_region.find(fd);
-    if (it != g_ashmem_region.end()) {
-        ::munmap(it->second, g_ashmem_size[fd]);
-        g_ashmem_region.erase(it);
-        g_ashmem_size.erase(fd);
-    }
-}
 
 extern "C" int bionic_ashmem_create_region(const char* name, size_t size) {
     (void)name;
@@ -293,9 +345,17 @@ static int futex_thread_class() {
 static bool futex_trace_enter(uint32_t* uaddr, uint32_t val, const struct timespec* timeout,
                               const char* kind) {
     const int cls = futex_thread_class();
-    const long long ms = timeout ? static_cast<long long>(timeout->tv_sec) * 1000 +
-                                       timeout->tv_nsec / 1000000
-                                 : -1;
+    long long ms = -1;
+    if (timeout) {
+        constexpr long long kMaxSecForMs =
+            (std::numeric_limits<long long>::max() - 1000) / 1000;
+        if (timeout->tv_sec > kMaxSecForMs) {
+            ms = std::numeric_limits<long long>::max();
+        } else {
+            ms = static_cast<long long>(timeout->tv_sec) * 1000 +
+                 timeout->tv_nsec / 1000000;
+        }
+    }
     if (cls == 0) {
         if (ms < 20) return false;
         if (g_futexTraceBudget.fetch_sub(1, std::memory_order_relaxed) <= 0) return false;
@@ -402,14 +462,54 @@ extern "C" int bionic_futex(uint32_t *uaddr, int futex_op, uint32_t val, const s
 
 
 
-                blocking_wait_note_budget(
-                    static_cast<uint64_t>(timeout->tv_sec) * 1000ull +
-                    static_cast<uint64_t>(timeout->tv_nsec) / 1000000ull);
-                const auto duration = std::chrono::seconds(timeout->tv_sec) +
-                                      std::chrono::nanoseconds(timeout->tv_nsec);
+                // Cap wait slices to 24h to avoid int64 nanosecond overflow on huge relative timeouts.
+                int64_t remSec = static_cast<int64_t>(timeout->tv_sec);
+                int64_t remNs = static_cast<int64_t>(timeout->tv_nsec);
+                constexpr uint64_t kMaxBudgetSec =
+                    (std::numeric_limits<uint64_t>::max() - 1000ull) / 1000ull;
+                const uint64_t budgetMs =
+                    static_cast<uint64_t>(remSec) > kMaxBudgetSec
+                        ? std::numeric_limits<uint64_t>::max()
+                        : static_cast<uint64_t>(remSec) * 1000ull +
+                              static_cast<uint64_t>(remNs) / 1000000ull;
+                blocking_wait_note_budget(budgetMs);
                 const bool traced = futex_trace_enter(uaddr, val, timeout, "timed");
                 const auto t0 = std::chrono::steady_clock::now();
-                if (q->cv.wait_for(qLock, duration) == std::cv_status::timeout) {
+                bool timedOut = false;
+                for (;;) {
+                    int64_t sliceSec = remSec;
+                    int64_t sliceNs = remNs;
+                    const bool partial = sliceSec > 86400;
+                    if (partial) {
+                        sliceSec = 86400;
+                        sliceNs = 0;
+                    }
+                    const auto duration = std::chrono::seconds(sliceSec) +
+                                          std::chrono::nanoseconds(sliceNs);
+                    const auto sliceStart = std::chrono::steady_clock::now();
+                    if (q->cv.wait_for(qLock, duration) != std::cv_status::timeout) {
+                        break;
+                    }
+                    if (!partial) {
+                        timedOut = true;
+                        break;
+                    }
+                    const int64_t elapsedNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - sliceStart)
+                            .count();
+                    remSec -= elapsedNs / 1000000000ll;
+                    remNs -= elapsedNs % 1000000000ll;
+                    if (remNs < 0) {
+                        remSec -= 1;
+                        remNs += 1000000000ll;
+                    }
+                    if (remSec < 0 || (remSec == 0 && remNs <= 0)) {
+                        timedOut = true;
+                        break;
+                    }
+                }
+                if (timedOut) {
                     qLock.unlock();
                     futex_leave(uaddr, q);
                     if (traced) futex_trace_exit(uaddr, "timeout", t0);
@@ -477,6 +577,7 @@ extern "C" int bionic_futex(uint32_t *uaddr, int futex_op, uint32_t val, const s
         futex_leave(uaddr, q);
         return 0;
     } else if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
+        if (val <= 0) return 0;
         // Copy the queue under the global lock: a leaving waiter may erase the
         // entry the moment it is released, so the iterator must not be touched
         // after unlock (use-after-erase crashed notify_one on garbage).
@@ -505,10 +606,11 @@ extern "C" int bionic_futex(uint32_t *uaddr, int futex_op, uint32_t val, const s
             if (it != g_futexQueues.end()) q = it->second;
         }
         if (q) {
+            // Wake all waiters on uaddr since waiters are not moved to uaddr2;
+            // spurious wakeups are legal and prevent stranding remaining waiters.
             std::lock_guard<std::mutex> qLock(q->mtx);
-            if (val == 1) q->cv.notify_one();
-            else q->cv.notify_all();
-            return val;
+            q->cv.notify_all();
+            return val > 0 ? val : 0;
         }
         return 0;
     }
@@ -650,17 +752,22 @@ extern "C" void* bionic_dlsym(void* handle, const char* symbol) {
         }
     }
 
-    // For a real host handle, prefer its own symbols first. A guest handle is
-    // excluded: it is a LibraryManager pointer, and ::dlsym would dereference it as
-    // one of its own — a SIGSEGV rather than a miss.
-    if (handle && handle != RTLD_DEFAULT && handle != DUMMY_HANDLE && !guest_handle) {
+    if (guest_handle) {
+        s_guestDlError = std::string("dlsym: undefined symbol: ") + symbol;
+        s_guestDlErrorPending = true;
+        logAndroidMessage(5, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] NOT FOUND (in guest library handle)");
+        return nullptr;
+    }
+
+    // For a real host handle, prefer its own symbols first.
+    if (handle && handle != RTLD_DEFAULT && handle != DUMMY_HANDLE) {
         if (void* real = ::dlsym(handle, symbol)) {
             logAndroidMessage(2, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] found in real handle");
             return real;
         }
     }
 
-    // Route through the shim symbol tables (syscall/graphics/input/audio).
+    // Route through the shim symbol tables (syscall/graphics/input/opensl/audio/media/asset).
     size_t count = 0;
     const SymbolEntry* symbols = get_syscall_symbols(&count);
     for (size_t i = 0; i < count; ++i) {
@@ -683,6 +790,13 @@ extern "C" void* bionic_dlsym(void* handle, const char* symbol) {
             return symbols[i].address;
         }
     }
+    symbols = get_opensl_symbols(&count);
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(symbols[i].name, symbol) == 0) {
+            logAndroidMessage(2, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] resolved via OpenSlShim");
+            return symbols[i].address;
+        }
+    }
     symbols = get_audio_symbols(&count);
     for (size_t i = 0; i < count; ++i) {
         if (strcmp(symbols[i].name, symbol) == 0) {
@@ -697,10 +811,16 @@ extern "C" void* bionic_dlsym(void* handle, const char* symbol) {
             return symbols[i].address;
         }
     }
+    symbols = get_asset_symbols(&count);
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(symbols[i].name, symbol) == 0) {
+            logAndroidMessage(2, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] resolved via AssetShim");
+            return symbols[i].address;
+        }
+    }
 
-    // If it was a dummy handle, do NOT search RTLD_DEFAULT globally.
-    // Fall back to guest libs; Android libs like libc.so have no host counterpart.
-    if (handle == DUMMY_HANDLE) {
+    // Search loaded guest libraries for DUMMY_HANDLE and RTLD_DEFAULT (dlopen(NULL)).
+    if (handle == DUMMY_HANDLE || handle == RTLD_DEFAULT || handle == nullptr) {
         if (kudroid_guest_symbol_lookup) {
             if (void* guest = kudroid_guest_symbol_lookup(symbol)) {
                 if (!is_universal_dummy(guest)) {
@@ -709,10 +829,12 @@ extern "C" void* bionic_dlsym(void* handle, const char* symbol) {
                 }
             }
         }
-        s_guestDlError = std::string("dlsym: undefined symbol: ") + symbol;
-        s_guestDlErrorPending = true;
-        logAndroidMessage(5, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] NOT FOUND (in dummy handle)");
-        return nullptr;
+        if (handle == DUMMY_HANDLE) {
+            s_guestDlError = std::string("dlsym: undefined symbol: ") + symbol;
+            s_guestDlErrorPending = true;
+            logAndroidMessage(5, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] NOT FOUND (in dummy handle)");
+            return nullptr;
+        }
     }
 
     // Fall back to the host process image.
@@ -720,6 +842,8 @@ extern "C" void* bionic_dlsym(void* handle, const char* symbol) {
     if (fallback) {
         logAndroidMessage(2, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] resolved via RTLD_DEFAULT fallback");
     } else {
+        s_guestDlError = std::string("dlsym: undefined symbol: ") + symbol;
+        s_guestDlErrorPending = true;
         logAndroidMessage(5, "KuDroidSyscall", std::string("bionic_dlsym: [") + symbol + "] NOT FOUND");
     }
     return fallback;

@@ -33,6 +33,11 @@ public abstract class Signature {
 
     public final String getAlgorithm() { return algorithm; }
 
+    public final void initVerify(java.security.cert.Certificate certificate) throws InvalidKeyException {
+        if (certificate == null) throw new InvalidKeyException("Certificate is null");
+        initVerify(certificate.getPublicKey());
+    }
+
     public final void initVerify(PublicKey key) throws InvalidKeyException {
         publicKey = null;
         privateKey = null;

@@ -87,11 +87,46 @@ class GuestTouchView: UIView {
         setupInput()
     }
 
+    private var edgeBackGesture: UIScreenEdgePanGestureRecognizer?
+
     private func setupInput() {
         isMultipleTouchEnabled = true
+        let backGesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgeBack(_:)))
+        backGesture.edges = .left
+        backGesture.delaysTouchesBegan = false
+        backGesture.cancelsTouchesInView = true
+        backGesture.delegate = self
+        addGestureRecognizer(backGesture)
+        edgeBackGesture = backGesture
         inactiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.cancelActiveTouches() }
+    }
+
+    /// True only when the guest runs in portrait; landscape apps keep raw edge touches.
+    private var isPortraitGuest: Bool {
+        let requested = kudroid_get_requested_orientation()
+        switch requested {
+        case 0, 6, 8, 11: return false
+        default: break
+        }
+        return bounds.height > bounds.width
+    }
+
+    @objc private func handleEdgeBack(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            cancelActiveTouches()
+        case .ended:
+            let translation = gesture.translation(in: self)
+            let velocity = gesture.velocity(in: self)
+            if translation.x > 24 && translation.x > abs(translation.y)
+                && (translation.x >= 56 || velocity.x >= 350) {
+                kudroid_dispatch_back()
+            }
+        default:
+            break
+        }
     }
 
     deinit {
@@ -155,7 +190,18 @@ class GuestTouchView: UIView {
             dispatchBatch(batch)
         }
     }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === edgeBackGesture else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        guard isPortraitGuest else { return false }
+        let velocity = (gestureRecognizer as? UIPanGestureRecognizer)?.velocity(in: self) ?? .zero
+        return velocity.x > abs(velocity.y)
+    }
 }
+
+extension GuestTouchView: UIGestureRecognizerDelegate {}
 
 struct GlobalMetalViewRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> GlobalMetalView {

@@ -328,30 +328,14 @@ struct DispatchScratch {
     GuestSiginfo info;
     GuestUcontext uc;
 };
-thread_local DispatchScratch t_scratch;
+constexpr int kMaxDispatchDepth = 4;
+thread_local DispatchScratch t_scratch[2][kMaxDispatchDepth];
 
-// Recursion guard. A guest handler that faults would otherwise re-enter here and
-// recurse until the stack is gone — the same shape as the bug this file fixes, and the
-// reason it must be impossible by construction rather than by catch.
+// Per-stack nesting depth and frame positions. Synchronous faults nested inside
+// a live handler decline to prevent recursion; bounded asynchronous nesting
+// (e.g. SIG_RESUME inside SIG_SUSPEND's sigsuspend) gets an isolated scratch slot.
 thread_local int t_depth[2] = {0, 0};
-
-// Track dispatch frame depth to distinguish recursive signals from nonlocal exits.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-thread_local uintptr_t t_depth_frame[2] = {0, 0};
+thread_local uintptr_t t_depth_frame[2][kMaxDispatchDepth] = {};
 
 // A local's address, as a stand-in for "where this frame is".
 //
@@ -470,16 +454,21 @@ bool guest_signal_dispatch(int host_signum, void* host_siginfo, void* host_ucont
             stack_id = 1;
         }
     }
-    if (t_depth[stack_id] != 0) {
-        if (frame < t_depth_frame[stack_id]) {
-            return false;  // deeper: the guest handler itself faulted
-        }
-        // The frame that raised the guard is gone. Reset rather than decline, or this
-        // thread never dispatches to the guest again.
-        t_depth[stack_id] = 0;
+    while (t_depth[stack_id] > 0 && frame >= t_depth_frame[stack_id][t_depth[stack_id] - 1]) {
+        // Earlier handler(s) exited nonlocally via siglongjmp; unwind stale slots.
+        --t_depth[stack_id];
+        t_depth_frame[stack_id][t_depth[stack_id]] = 0;
     }
-    ++t_depth[stack_id];
-    t_depth_frame[stack_id] = frame;
+    const int depth_idx = t_depth[stack_id];
+    if (depth_idx > 0) {
+        // Decline recursive synchronous faults (handler itself faulted) or excessive nesting.
+        // Allow bounded nested asynchronous signals (e.g. SIG_RESUME inside SIG_SUSPEND).
+        if (is_sync_fault_signal(host_signum) || depth_idx >= kMaxDispatchDepth) {
+            return false;
+        }
+    }
+    t_depth_frame[stack_id][depth_idx] = frame;
+    t_depth[stack_id] = depth_idx + 1;
     const AsyncHandlerScope asyncScope(host_signum);
 
     const int guest_signum = host_signal_to_guest(host_signum);
@@ -493,7 +482,7 @@ bool guest_signal_dispatch(int host_signum, void* host_siginfo, void* host_ucont
         auto fn = reinterpret_cast<void (*)(int)>(handler);
         fn(guest_signum);
     } else {
-        DispatchScratch& s = t_scratch;
+        DispatchScratch& s = t_scratch[stack_id][depth_idx];
         std::memset(&s, 0, sizeof(s));
 
         s.info.signo = guest_signum;
@@ -646,8 +635,10 @@ bool guest_signal_dispatch(int host_signum, void* host_siginfo, void* host_ucont
 #endif
     }
 
-    --t_depth[stack_id];
-    t_depth_frame[stack_id] = 0;
+    if (t_depth[stack_id] > depth_idx) {
+        t_depth[stack_id] = depth_idx;
+        t_depth_frame[stack_id][depth_idx] = 0;
+    }
     return state_changed;
 }
 
@@ -962,8 +953,7 @@ void guest_signal_reset_for_test() {
     }
     t_depth[0] = 0;
     t_depth[1] = 0;
-    t_depth_frame[0] = 0;
-    t_depth_frame[1] = 0;
+    std::memset(t_depth_frame, 0, sizeof(t_depth_frame));
 }
 
 // ── Sending a signal ─────────────────────────────────────────────────────────

@@ -77,9 +77,10 @@ public final class Field extends AccessibleObject {
     // isAccessible()/setAccessible() come from AccessibleObject, which is also the type
     // apps reference when they unlock several members at once.
 
-    public boolean isSynthetic() {
-        return false;
-    }
+    public native boolean isSynthetic();
+
+    @Override
+    public native java.lang.annotation.Annotation[] getDeclaredAnnotations();
 
     public boolean equals(Object other) {
         return (other instanceof Field) && ((Field) other).artField == artField;

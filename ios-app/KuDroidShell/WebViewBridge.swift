@@ -204,6 +204,7 @@ private final class BrowserEntry: NSObject, WKNavigationDelegate, WKUIDelegate, 
     func settings() {
         web?.customUserAgent = userAgent
         web?.configuration.preferences.javaScriptEnabled = javaScript
+        web?.configuration.defaultWebpagePreferences.allowsContentJavaScript = javaScript
     }
     func load(_ text: String, headers: [String: String]) {
         guard active, let target = URL(string: text), let scheme = target.scheme?.lowercased() else {
@@ -312,11 +313,13 @@ private final class BrowserEntry: NSObject, WKNavigationDelegate, WKUIDelegate, 
             initialURL = nil; initialHTML = false; lastPolicyURL = text; decisionHandler(.allow, preferences); return
         }
         lastPolicyURL = text
-        if navigationAction.request.httpMethod?.uppercased() == "POST" { decisionHandler(.allow, preferences); return }
+        let scheme = target.scheme?.lowercased() ?? ""
+        if navigationAction.request.httpMethod?.uppercased() == "POST" && ["http", "https"].contains(scheme) {
+            decisionHandler(.allow, preferences); return
+        }
         let flags: Int32 = (main ? 1 : 0) | (navigationAction.navigationType == .linkActivated ? 2 : 0)
         requestDecision(text, method: navigationAction.request.httpMethod ?? "GET", headers: navigationAction.request.allHTTPHeaderFields ?? [:], flags: flags) { [weak self] allow in
             guard let self, self.active, allow else { decisionHandler(.cancel, preferences); return }
-            let scheme = target.scheme?.lowercased() ?? ""
             if ["http", "https", "about", "data"].contains(scheme) { decisionHandler(.allow, preferences) }
             else {
                 decisionHandler(.cancel, preferences)
@@ -367,6 +370,8 @@ private final class BrowserEntry: NSObject, WKNavigationDelegate, WKUIDelegate, 
         guard active else { return }
         let value = error as NSError
         if value.domain == NSURLErrorDomain && value.code == NSURLErrorCancelled { return }
+        // Policy-canceled navigations (such as custom-scheme overrides) are not load errors on Android WebView.
+        if value.domain == "WebKitErrorDomain" && (value.code == 102 || value.code == 204) { return }
         log.write("load-error", handle: handle, url: web?.url?.absoluteString, detail: "domain=\(value.domain) code=\(value.code)")
         errorLabel.text = "Page couldn’t load. Tap Reload to try again."; errorLabel.isHidden = false
         var code: Int32 = -1
@@ -388,7 +393,9 @@ private final class BrowserEntry: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil { initialURL = nil; initialHTML = false; webView.load(navigationAction.request) }
+        if navigationAction.targetFrame == nil, let target = navigationAction.request.url, !target.absoluteString.isEmpty {
+            initialURL = nil; initialHTML = false; webView.load(navigationAction.request)
+        }
         return nil
     }
     func webViewDidClose(_ webView: WKWebView) { close() }

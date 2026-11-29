@@ -34,6 +34,15 @@ bool Invoke_java_lang_System(Interpreter* interp, const char* name, const DexVal
 
         auto* src_arr = reinterpret_cast<DexArray*>(src_obj);
         auto* dst_arr = reinterpret_cast<DexArray*>(dst_obj);
+        DexClass* src_comp = src_arr->clazz->component_type;
+        DexClass* dst_comp = dst_arr->clazz->component_type;
+        if (src_comp == nullptr || dst_comp == nullptr ||
+            src_comp->is_primitive != dst_comp->is_primitive ||
+            (src_comp->is_primitive && src_comp != dst_comp)) {
+            interp->ThrowException("Ljava/lang/ArrayStoreException;",
+                                   "arraycopy incompatible array types");
+            return true;
+        }
 
         // Sum in 64 bits: src_pos + length wraps in int32 for a large length, which used
         // to pass the range test and then read past the end of the array.
@@ -44,8 +53,25 @@ bool Invoke_java_lang_System(Interpreter* interp, const char* name, const DexVal
             interp->ThrowException("Ljava/lang/ArrayIndexOutOfBoundsException;", "arraycopy range invalid");
             return true;
         }
+        if (length == 0) return true;
 
-        uint32_t elem_size = interp->linker()->ElementSize(src_arr->clazz->component_type);
+        if (!src_comp->is_primitive && src_arr != dst_arr && !src_comp->IsSubClassOf(dst_comp)) {
+            auto** src_refs = reinterpret_cast<DexObject**>(src_arr + 1);
+            auto** dst_refs = reinterpret_cast<DexObject**>(dst_arr + 1);
+            for (int32_t i = 0; i < length; ++i) {
+                DexObject* elem = src_refs[src_pos + i];
+                if (elem != nullptr &&
+                    (elem->clazz == nullptr || !elem->clazz->IsSubClassOf(dst_comp))) {
+                    interp->ThrowException("Ljava/lang/ArrayStoreException;",
+                                           "arraycopy incompatible element");
+                    return true;
+                }
+                dst_refs[dst_pos + i] = elem;
+            }
+            return true;
+        }
+
+        uint32_t elem_size = interp->linker()->ElementSize(src_comp);
         uint8_t* src_data =
             reinterpret_cast<uint8_t*>(src_arr + 1) + static_cast<size_t>(src_pos) * elem_size;
         uint8_t* dst_data =
@@ -132,6 +158,8 @@ bool Invoke_java_lang_Math(Interpreter* /*interp*/, const char* name, const DexV
     if (std::strcmp(name, "exp") == 0) { *result = DexValue::Double(std::exp(args[0].d)); return true; }
     if (std::strcmp(name, "log") == 0) { *result = DexValue::Double(std::log(args[0].d)); return true; }
     if (std::strcmp(name, "log10") == 0) { *result = DexValue::Double(std::log10(args[0].d)); return true; }
+    if (std::strcmp(name, "log1p") == 0) { *result = DexValue::Double(std::log1p(args[0].d)); return true; }
+    if (std::strcmp(name, "expm1") == 0) { *result = DexValue::Double(std::expm1(args[0].d)); return true; }
     if (std::strcmp(name, "sqrt") == 0) { *result = DexValue::Double(std::sqrt(args[0].d)); return true; }
     if (std::strcmp(name, "cbrt") == 0) { *result = DexValue::Double(std::cbrt(args[0].d)); return true; }
     if (std::strcmp(name, "pow") == 0) { *result = DexValue::Double(std::pow(args[0].d, args[1].d)); return true; }
@@ -356,23 +384,142 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
         interp->ThrowException("Ljava/lang/NullPointerException;", "null string receiver");
         return true;
     }
-    if (linker != nullptr) {
-        DexClass* str_class = linker->FindClass("Ljava/lang/String;");
-        if (str_class != nullptr && self->clazz != str_class) {
-            interp->ThrowException("Ljava/lang/ClassCastException;",
-                                   "receiver is not java.lang.String");
-            return true;
-        }
-    }
-
-    if (std::strcmp(name, "intern") == 0) {
-        result->l = linker->InternString(std::string(self->utf8 ? self->utf8 : "", self->length));
+    DexClass* str_class = linker != nullptr ? linker->StringClass() : self->clazz;
+    if (str_class != nullptr && self->clazz != str_class) {
+        interp->ThrowException("Ljava/lang/ClassCastException;",
+                               "receiver is not java.lang.String");
         return true;
     }
+
     if (std::strcmp(name, "length") == 0) {
-        *result = DexValue::Int(self->ascii ? static_cast<int32_t>(self->length)
-                                           : static_cast<int32_t>(Utf16Length(
-                                                 self->utf8, self->length)));
+        *result = DexValue::Int(static_cast<int32_t>(EnsureUtf16Length(self)));
+        return true;
+    }
+    if (std::strcmp(name, "hashCode") == 0) {
+        *result = DexValue::Int(ComputeStringHash(self));
+        return true;
+    }
+    if (std::strcmp(name, "equals") == 0) {
+        DexObject* rhs_obj = num_args > 1 ? args[1].l : nullptr;
+        if (rhs_obj == self) {
+            *result = DexValue::Int(1);
+            return true;
+        }
+        if (rhs_obj == nullptr || (str_class != nullptr && rhs_obj->clazz != str_class)) {
+            *result = DexValue::Int(0);
+            return true;
+        }
+        auto* other = reinterpret_cast<DexString*>(rhs_obj);
+        if (self->hash_computed && other->hash_computed && self->hash != other->hash) {
+            *result = DexValue::Int(0);
+            return true;
+        }
+        if (self->ascii && other->ascii) {
+            const bool eq = self->length == other->length &&
+                (self->length == 0 ||
+                 std::memcmp(self->utf8, other->utf8, self->length) == 0);
+            *result = DexValue::Int(eq ? 1 : 0);
+            return true;
+        }
+        if (EnsureUtf16Length(self) != EnsureUtf16Length(other)) {
+            *result = DexValue::Int(0);
+            return true;
+        }
+        Utf16View lhs(self);
+        Utf16View rhs(other);
+        bool eq = true;
+        for (uint32_t i = 0; i < lhs.length(); ++i) {
+            if (lhs.at(i) != rhs.at(i)) {
+                eq = false;
+                break;
+            }
+        }
+        *result = DexValue::Int(eq ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "charAt") == 0 && self->ascii) {
+        const int32_t index = args[1].i;
+        if (index < 0 || static_cast<uint32_t>(index) >= self->length) {
+            interp->ThrowException("Ljava/lang/StringIndexOutOfBoundsException;",
+                                   "charAt " + std::to_string(index));
+            return true;
+        }
+        *result = DexValue::Int(static_cast<uint8_t>(self->utf8[index]));
+        return true;
+    }
+    if (std::strcmp(name, "startsWith") == 0) {
+        if (num_args < 2 || args[1].l == nullptr) {
+            interp->ThrowException("Ljava/lang/NullPointerException;", "prefix null");
+            return true;
+        }
+        if (str_class != nullptr && args[1].l->clazz != str_class) {
+            interp->ThrowException("Ljava/lang/ClassCastException;",
+                                   "prefix is not java.lang.String");
+            return true;
+        }
+        auto* prefix = reinterpret_cast<DexString*>(args[1].l);
+        const int32_t toffset = num_args > 2 ? args[2].i : 0;
+        if (self->ascii && prefix->ascii) {
+            if (toffset < 0 || static_cast<int64_t>(toffset) + prefix->length > self->length) {
+                *result = DexValue::Int(0);
+                return true;
+            }
+            const bool ok = prefix->length == 0 ||
+                std::memcmp(self->utf8 + toffset, prefix->utf8, prefix->length) == 0;
+            *result = DexValue::Int(ok ? 1 : 0);
+            return true;
+        }
+        Utf16View lhs(self);
+        Utf16View rhs(prefix);
+        if (toffset < 0 || static_cast<int64_t>(toffset) + rhs.length() > lhs.length()) {
+            *result = DexValue::Int(0);
+            return true;
+        }
+        bool ok = true;
+        for (uint32_t i = 0; i < rhs.length(); ++i) {
+            if (lhs.at(static_cast<uint32_t>(toffset) + i) != rhs.at(i)) {
+                ok = false;
+                break;
+            }
+        }
+        *result = DexValue::Int(ok ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "getChars") == 0) {
+        const int32_t srcBegin = args[1].i;
+        const int32_t srcEnd = args[2].i;
+        auto* dst = reinterpret_cast<DexArray*>(args[3].l);
+        const int32_t dstBegin = args[4].i;
+        if (dst == nullptr) {
+            interp->ThrowException("Ljava/lang/NullPointerException;", "dst == null");
+            return true;
+        }
+        const int32_t strLen = static_cast<int32_t>(EnsureUtf16Length(self));
+        if (srcBegin < 0 || srcEnd < srcBegin || srcEnd > strLen) {
+            interp->ThrowException("Ljava/lang/StringIndexOutOfBoundsException;",
+                                   "getChars src range");
+            return true;
+        }
+        const int32_t count = srcEnd - srcBegin;
+        if (dstBegin < 0 || static_cast<int64_t>(dstBegin) + count > dst->length) {
+            interp->ThrowException("Ljava/lang/ArrayIndexOutOfBoundsException;",
+                                   "getChars dst range");
+            return true;
+        }
+        auto* out = reinterpret_cast<uint16_t*>(dst + 1) + dstBegin;
+        if (self->ascii) {
+            const auto* in = reinterpret_cast<const uint8_t*>(self->utf8) + srcBegin;
+            for (int32_t i = 0; i < count; ++i) out[i] = in[i];
+        } else {
+            Utf16View lhs(self);
+            for (int32_t i = 0; i < count; ++i) {
+                out[i] = lhs.at(static_cast<uint32_t>(srcBegin + i));
+            }
+        }
+        return true;
+    }
+    if (std::strcmp(name, "intern") == 0) {
+        result->l = linker->InternString(std::string(self->utf8 ? self->utf8 : "", self->length));
         return true;
     }
 
@@ -423,13 +570,10 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
             interp->ThrowException("Ljava/lang/NullPointerException;", "needle null");
             return true;
         }
-        if (linker != nullptr) {
-            DexClass* str_class = linker->FindClass("Ljava/lang/String;");
-            if (str_class != nullptr && args[1].l->clazz != str_class) {
-                interp->ThrowException("Ljava/lang/ClassCastException;",
-                                       "needle is not java.lang.String");
-                return true;
-            }
+        if (str_class != nullptr && args[1].l->clazz != str_class) {
+            interp->ThrowException("Ljava/lang/ClassCastException;",
+                                   "needle is not java.lang.String");
+            return true;
         }
         Utf16View needle(AsString(args[1]));
         const int32_t nlen = static_cast<int32_t>(needle.length());
@@ -510,11 +654,56 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
             result->l = linker->NewString(Utf16ToUtf8(units.data(), units.size()));
             return true;
         }
+        auto charseq_to_utf8 = [&](DexObject* obj, std::string* out_utf8) -> bool {
+            if (obj == nullptr) {
+                interp->ThrowException("Ljava/lang/NullPointerException;", "replace argument null");
+                return false;
+            }
+            if (str_class != nullptr && obj->clazz != str_class) {
+                DexMethod* to_str =
+                    obj->clazz != nullptr
+                        ? obj->clazz->FindVirtualMethod("toString", "()Ljava/lang/String;")
+                        : nullptr;
+                if (to_str == nullptr) {
+                    interp->ThrowException("Ljava/lang/ClassCastException;",
+                                           "CharSequence missing toString");
+                    return false;
+                }
+                DexValue self_arg = DexValue::Ref(obj);
+                DexValue str_val = interp->Execute(to_str, &self_arg, 1);
+                if (interp->HasPendingException()) return false;
+                obj = str_val.l;
+                if (obj == nullptr) {
+                    interp->ThrowException("Ljava/lang/NullPointerException;",
+                                           "CharSequence.toString returned null");
+                    return false;
+                }
+            }
+            auto* ds = reinterpret_cast<DexString*>(obj);
+            out_utf8->assign(ds->utf8 ? ds->utf8 : "", ds->length);
+            return true;
+        };
+        std::string target;
+        std::string replacement;
+        if (!charseq_to_utf8(num_args > 1 ? args[1].l : nullptr, &target) ||
+            !charseq_to_utf8(num_args > 2 ? args[2].l : nullptr, &replacement)) {
+            return true;
+        }
         const std::string haystack(self->utf8 ? self->utf8 : "", self->length);
-        const std::string target = GetStringUtf8(args[1]);
-        const std::string replacement = GetStringUtf8(args[2]);
         if (target.empty()) {
-            result->l = linker->NewString(haystack);
+            if (replacement.empty()) {
+                result->l = linker->NewString(haystack);
+                return true;
+            }
+            std::string out;
+            out.reserve(haystack.size() + (view.length() + 1) * replacement.size());
+            out += replacement;
+            for (uint32_t i = 0; i < view.length(); ++i) {
+                const uint16_t u = view.at(i);
+                out += Utf16ToUtf8(&u, 1);
+                out += replacement;
+            }
+            result->l = linker->NewString(out);
             return true;
         }
         std::string out;
@@ -583,7 +772,6 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
     }
     if (std::strcmp(name, "equalsIgnoreCase") == 0) {
         DexString* other = AsString(args[1]);
-        DexClass* str_class = linker != nullptr ? linker->FindClass("Ljava/lang/String;") : nullptr;
         if (other == nullptr || (str_class != nullptr && other->clazz != str_class)) {
             *result = DexValue::Int(0);
             return true;
@@ -613,7 +801,6 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
             interp->ThrowException("Ljava/lang/NullPointerException;", "compareTo null");
             return true;
         }
-        DexClass* str_class = linker != nullptr ? linker->FindClass("Ljava/lang/String;") : nullptr;
         if (str_class != nullptr && other->clazz != str_class) {
             interp->ThrowException("Ljava/lang/ClassCastException;", "compareTo non-string");
             return true;
@@ -662,9 +849,59 @@ bool Invoke_java_lang_String(Interpreter* interp, const DexMethod* method,
 
 // java.lang.Thread
 
-// Thread that is currently running bytecode. Set on entry to a Java thread body
-// so currentThread() can return the right object without a thread-id map.
+// Thread that is currently running bytecode, paired with its linker so tests
+// creating multiple linkers on the same host thread never reuse stale objects.
 thread_local DexObject* t_current_thread = nullptr;
+thread_local DexClassLinker* t_current_thread_linker = nullptr;
+
+thread_local bool t_current_thread_published = false;
+
+void SetCurrentThreadObject(DexObject* thread, DexClassLinker* linker) {
+    if (!t_current_thread_published) {
+        // The slot lives as long as the thread, so it is published once.
+        GcThreads::PublishThreadObject(&t_current_thread);
+        t_current_thread_published = true;
+    }
+    t_current_thread = thread;
+    t_current_thread_linker = linker;
+}
+
+std::mutex g_main_thread_mtx;
+DexClassLinker* g_main_thread_linker = nullptr;
+uint32_t g_main_thread_tid = 0;
+
+void ClearCurrentThreadTls() {
+    t_current_thread = nullptr;
+    t_current_thread_linker = nullptr;
+}
+
+int64_t NextNativeThreadId(DexClass* thread_klass) {
+    if (thread_klass != nullptr) {
+        if (DexField* f = thread_klass->FindStaticField("nextThreadId", "J")) {
+            DexValue& slot = thread_klass->static_values[f->offset_or_slot];
+            if (slot.j < 2) slot.j = 2;
+            const int64_t id = slot.j;
+            slot.j = id + 1;
+            return id;
+        }
+    }
+    static std::atomic<int64_t> fallback_id{100000};
+    return fallback_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+void InitNativeThreadFields(DexClassLinker* linker, DexObject* obj, const char* name, int64_t tid) {
+    if (obj == nullptr || obj->clazz == nullptr) return;
+    SetRefField(obj, "name", "Ljava/lang/String;", linker->NewString(name));
+    if (DexField* f = obj->clazz->FindInstanceField("priority", "I")) {
+        obj->SetField<int32_t>(f->offset_or_slot, 5);
+    }
+    if (DexField* f = obj->clazz->FindInstanceField("started", "Z")) {
+        obj->SetField<uint8_t>(f->offset_or_slot, 1);
+    }
+    SetLongField(obj, "tid", tid);
+    SetLongField(obj, "nativePeer",
+                 static_cast<int64_t>(reinterpret_cast<uintptr_t>(pthread_self())));
+}
 
 // The main thread has no java.lang.Thread object until something asks for one.
 DexObject* MainThreadObject(Interpreter* interp) {
@@ -676,14 +913,44 @@ DexObject* MainThreadObject(Interpreter* interp) {
     if (slot.l == nullptr) {
         slot.l = interp->linker()->AllocObject(klass);
         if (slot.l != nullptr) {
-            SetRefField(slot.l, "name", "Ljava/lang/String;", interp->linker()->NewString("main"));
+            InitNativeThreadFields(interp->linker(), slot.l, "main", 1);
         }
     }
     return slot.l;
 }
 
 DexObject* CurrentThreadObject(Interpreter* interp) {
-    return t_current_thread != nullptr ? t_current_thread : MainThreadObject(interp);
+    DexClassLinker* linker = interp->linker();
+    if (t_current_thread != nullptr && t_current_thread_linker == linker) {
+        return t_current_thread;
+    }
+    const uint32_t self_tid = Monitor::SelfThreadId();
+    bool is_main = false;
+    {
+        std::lock_guard<std::mutex> lock(g_main_thread_mtx);
+        if (g_main_thread_linker != linker) {
+            g_main_thread_linker = linker;
+            g_main_thread_tid = self_tid;
+            is_main = true;
+        } else {
+            is_main = (g_main_thread_tid == self_tid);
+        }
+    }
+    if (is_main) {
+        DexObject* main_obj = MainThreadObject(interp);
+        if (main_obj != nullptr) SetCurrentThreadObject(main_obj, linker);
+        return main_obj;
+    }
+    // Native-created pthread entering Java/JNI gets its own distinct Thread identity.
+    DexClass* klass = linker->FindClass("Ljava/lang/Thread;");
+    if (klass == nullptr || !interp->EnsureInitialized(klass)) return nullptr;
+    DexObject* obj = linker->AllocObject(klass);
+    if (obj != nullptr) {
+        const std::string thread_name = "Thread-Native-" + std::to_string(self_tid);
+        InitNativeThreadFields(linker, obj, thread_name.c_str(), NextNativeThreadId(klass));
+        SetCurrentThreadObject(obj, linker);
+    }
+    return obj;
 }
 
 DexObject* ThreadParkLock(Interpreter* interp, DexObject* thread) {
@@ -807,7 +1074,7 @@ bool Invoke_java_lang_Throwable(Interpreter* interp, const char* name, const Dex
 bool Invoke_java_lang_Thread(Interpreter* interp, const char* name, const DexValue* args,
                              size_t num_args, DexValue* result) {
     if (std::strcmp(name, "currentThread") == 0) {
-        result->l = t_current_thread != nullptr ? t_current_thread : MainThreadObject(interp);
+        result->l = CurrentThreadObject(interp);
         return true;
     }
     if (std::strcmp(name, "sleep") == 0) {
@@ -849,7 +1116,7 @@ bool Invoke_java_lang_Thread(Interpreter* interp, const char* name, const DexVal
         return true;
     }
     if (std::strcmp(name, "yield") == 0) {
-        VmLockRelease unlocked;
+        VmLockSafeRelease unlocked;
         std::this_thread::yield();
         return true;
     }
@@ -888,31 +1155,78 @@ bool Invoke_java_lang_Thread(Interpreter* interp, const char* name, const DexVal
             DexObject* self;
             DexMethod* body;
             int32_t priority;
+            // Keeps the Thread object alive until the new thread has published it; the
+            // starter may return and drop its references before the thread runs.
+            DexJniEnv* jni;
+            jobject start_ref;
+            void ReleaseStartRef() {
+                if (jni != nullptr && start_ref != nullptr) jni->DeleteGlobalRef(start_ref);
+                start_ref = nullptr;
+            }
         };
-        constexpr size_t kJavaThreadStackSize = 16u * 1024u * 1024u;
-        auto* start = new ThreadStart{interp, self, body, priority};
+        constexpr size_t kJavaThreadStackSize = 2u * 1024u * 1024u;
+        DexJniEnv* start_jni = interp->jni_env();
+        auto* start = new ThreadStart{interp, self, body, priority, start_jni,
+                                      start_jni != nullptr ? start_jni->AddGlobalRef(self) : nullptr};
+        const auto discard_start = [](ThreadStart* record) {
+            record->ReleaseStartRef();
+            delete record;
+        };
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, kJavaThreadStackSize);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        const int attrRc = pthread_attr_init(&attr);
+        int rc = attrRc;
+        const char* operation = "pthread_attr_init";
+        if (rc == 0) {
+            operation = "pthread_attr_setstacksize";
+            rc = pthread_attr_setstacksize(&attr, kJavaThreadStackSize);
+        }
+        if (rc == 0) {
+            operation = "pthread_attr_setdetachstate";
+            rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        }
+        if (rc != 0) {
+            if (attrRc == 0) pthread_attr_destroy(&attr);
+            discard_start(start);
+            char message[256];
+            std::snprintf(message, sizeof(message), "%s failed: error=%d (%s), stack=%zu",
+                          operation, rc, std::strerror(rc), kJavaThreadStackSize);
+            std::fprintf(stderr, "[KuART][THREAD] %s\n", message);
+            interp->ThrowException("Ljava/lang/OutOfMemoryError;", message);
+            return true;
+        }
         pthread_t worker;
-        const int rc = pthread_create(
+        rc = pthread_create(
             &worker, &attr,
             [](void* raw) -> void* {
                 std::unique_ptr<ThreadStart> t(static_cast<ThreadStart*>(raw));
                 ApplyHostThreadPriority(t->priority);
-                t_current_thread = t->self;
+                {
+                    // Once the thread's own slot holds the Thread object, the start
+                    // reference is no longer needed.
+                    VmLockGuard vm_lock;
+                    SetCurrentThreadObject(t->self, t->interp->linker());
+                    t->ReleaseStartRef();
+                }
                 DexValue arg = DexValue::Ref(t->self);
                 // Execute takes the VM lock itself at depth 0.
                 t->interp->Execute(t->body, &arg, 1);
-                t->interp->ClearPendingException();
+                {
+                    // Per-thread state read by the collector changes under the VM lock.
+                    VmLockGuard vm_lock;
+                    t->interp->ClearPendingException();
+                    DexJniEnv::DetachThread();
+                }
                 return nullptr;
             },
             start);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
-            delete start;
-            interp->ThrowException("Ljava/lang/OutOfMemoryError;", "pthread_create failed");
+            discard_start(start);
+            char message[256];
+            std::snprintf(message, sizeof(message), "pthread_create failed: error=%d (%s), stack=%zu",
+                          rc, std::strerror(rc), kJavaThreadStackSize);
+            std::fprintf(stderr, "[KuART][THREAD] %s\n", message);
+            interp->ThrowException("Ljava/lang/OutOfMemoryError;", message);
             return true;
         }
         SetLongField(self, "nativePeer",

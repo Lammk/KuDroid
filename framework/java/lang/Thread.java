@@ -17,6 +17,7 @@ public class Thread implements Runnable {
 
     private static UncaughtExceptionHandler defaultHandler;
     private static int threadSeq;
+    private static long nextThreadId = 2;
     private static Thread mainThread;
 
     private Runnable target;
@@ -30,6 +31,8 @@ public class Thread implements Runnable {
     private Object parkBlocker;
     private long parkPermit;
     private UncaughtExceptionHandler handler;
+    private long tid;
+    java.util.IdentityHashMap<InheritableThreadLocal<?>, Object> inheritableThreadLocals;
 
     /** pthread_t pointer held by native; 0 = not running yet. */
     private long nativePeer;
@@ -49,6 +52,18 @@ public class Thread implements Runnable {
     public Thread(Runnable target, String name) {
         this.target = target;
         this.name = name == null ? nextName() : name;
+        this.tid = nextId();
+        Thread parent = mainThread != null ? currentThread() : null;
+        if (parent != null && parent != this && parent.inheritableThreadLocals != null) {
+            java.util.IdentityHashMap<InheritableThreadLocal<?>, Object> inherited =
+                    new java.util.IdentityHashMap<InheritableThreadLocal<?>, Object>();
+            for (java.util.Map.Entry<InheritableThreadLocal<?>, Object> entry :
+                    parent.inheritableThreadLocals.entrySet()) {
+                InheritableThreadLocal<?> key = entry.getKey();
+                inherited.put(key, key.childValueRaw(entry.getValue()));
+            }
+            this.inheritableThreadLocals = inherited;
+        }
     }
 
     public Thread(ThreadGroup group, Runnable target) {
@@ -67,12 +82,16 @@ public class Thread implements Runnable {
         return "Thread-" + (threadSeq++);
     }
 
+    private static synchronized long nextId() {
+        return nextThreadId++;
+    }
+
     public synchronized void start() {
         if (started) {
             throw new IllegalStateException("thread has started");
         }
-        started = true;
         nativeStart();
+        started = true;
     }
 
     public void run() {
@@ -136,7 +155,7 @@ public class Thread implements Runnable {
     }
 
     public long getId() {
-        return nativePeer;
+        return tid;
     }
 
     public void interrupt() {

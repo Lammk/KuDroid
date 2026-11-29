@@ -196,7 +196,7 @@ int kuart_take_pending_exception(const char** out);
 
 
 
-#define KUART_THREAD_STATE_WORDS 4
+#define KUART_THREAD_STATE_WORDS 7
 void kuart_save_thread_state(size_t out_state[KUART_THREAD_STATE_WORDS]);
 void kuart_restore_thread_state(const size_t state[KUART_THREAD_STATE_WORDS]);
 
@@ -211,6 +211,7 @@ void kuart_dispatch_text_input(const char* utf8);
 // Backspace from the host keyboard. Separate from text input because it deletes
 // relative to the cursor rather than inserting.
 void kuart_dispatch_delete_backward(void);
+void kuart_dispatch_back(void);
 void kuart_dispatch_key_event(int action, int keyCode, int64_t downTimeNanos, int64_t eventTimeNanos);
 
 // Deliver the outcome of Activity.requestPermissions to the Activity on the Looper

@@ -28,6 +28,7 @@ extern "C" {
 
 void kudroid_audio_session_resume(void);
 void kudroid_audio_session_suspend(void);
+void kudroid_audio_reset(void);
 
 // Minimum workable buffer in bytes, or 0 if the parameters make no sense.
 //

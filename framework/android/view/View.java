@@ -97,6 +97,8 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     boolean mHasFocus;
     long mTouchDownTime;
     boolean mLongClickFired;
+    Runnable mPendingLongPress;
+    ViewRootImpl mViewRootImpl;
     boolean mLaidOut;
     boolean mLayoutRequested = true;
     boolean mLayoutRequired;
@@ -119,6 +121,7 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     boolean mClickable;
     boolean mLongClickable;
     boolean mFocusable = true;
+    int mFocusableMode = FOCUSABLE;
     boolean mFocusableInTouchMode;
     boolean mSelected;
     boolean mPressed;
@@ -490,7 +493,14 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
      */
     public boolean requestFocus() { return ViewAttributes.requestFocus(this); }
     public boolean isFocusable() { return mFocusable; }
-    public void setFocusable(boolean focusable) { mFocusable = focusable; }
+    public void setFocusable(boolean focusable) {
+        mFocusable = focusable;
+        mFocusableMode = focusable ? FOCUSABLE : NOT_FOCUSABLE;
+    }
+    public void setFocusable(int focusable) {
+        mFocusableMode = focusable;
+        mFocusable = focusable != NOT_FOCUSABLE;
+    }
     public boolean isFocusableInTouchMode() { return mFocusableInTouchMode; }
     public void setFocusableInTouchMode(boolean focusable) { ViewAttributes.setFocusableInTouchMode(this, focusable); }
     /** The token identifying the window this view is in. */
@@ -651,7 +661,31 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     /** Enqueue work for the UI thread after the requested delay. */
     public boolean postDelayed(Runnable action, long delayMillis) { return ViewDrawing.postDelayed(this, action, delayMillis); }
     /** Remove queued instances of a Runnable posted through this View. */
-    public boolean removeCallbacks(Runnable action) { return ViewDrawing.removeCallbacks(this, action); }
+    public boolean removeCallbacks(Runnable action) {
+        if (action != null) {
+            Choreographer.getInstance().removeCallbacks(Choreographer.CALLBACK_ANIMATION, action, this);
+        }
+        return ViewDrawing.removeCallbacks(this, action);
+    }
+    void scheduleLongPressRunnable() {
+        cancelLongPressRunnable();
+        mPendingLongPress = new Runnable() {
+            @Override public void run() {
+                mPendingLongPress = null;
+                if (mPressed && !mLongClickFired && mLongClickable && isAttachedToWindow()) {
+                    mLongClickFired = true;
+                    performLongClick();
+                }
+            }
+        };
+        postDelayed(mPendingLongPress, LONG_PRESS_TIMEOUT);
+    }
+    void cancelLongPressRunnable() {
+        if (mPendingLongPress != null) {
+            removeCallbacks(mPendingLongPress);
+            mPendingLongPress = null;
+        }
+    }
     public final void cancelPendingInputEvents() { dispatchCancelPendingInputEvents(); }
     protected void dispatchCancelPendingInputEvents() { onCancelPendingInputEvents(); }
     public void onCancelPendingInputEvents() { ViewDrawing.onCancelPendingInputEvents(this); }
@@ -699,6 +733,25 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) { return ViewDrawing.dispatchApplyWindowInsets(this, insets); }
     public WindowInsets getRootWindowInsets() { return ViewDrawing.getRootWindowInsets(this); }
     public WindowInsets computeSystemWindowInsets(WindowInsets in, android.graphics.Rect outLocalInsets) { return ViewDrawing.computeSystemWindowInsets(this, in, outLocalInsets); }
+    public boolean computeFitSystemWindows(android.graphics.Rect inoutInsets, android.graphics.Rect outLocalInsets) {
+        if (outLocalInsets != null) outLocalInsets.set(0, 0, 0, 0);
+        return false;
+    }
+    public void makeOptionalFitsSystemWindows() { }
+    public static class AttachInfo {
+        final ViewRootImpl mViewRootImpl;
+        final android.graphics.Rect mVisibleInsets = new android.graphics.Rect();
+        final android.graphics.Rect mContentInsets = new android.graphics.Rect();
+        final android.graphics.Rect mStableInsets = new android.graphics.Rect();
+        AttachInfo(ViewRootImpl root) { mViewRootImpl = root; }
+    }
+    public ViewRootImpl getViewRootImpl() {
+        View root = getRootView();
+        if (!root.mAttachedToWindow && !mAttachedToWindow) return null;
+        if (root.mViewRootImpl == null) root.mViewRootImpl = new ViewRootImpl(root);
+        root.mViewRootImpl.syncVisibleInsets(this);
+        return root.mViewRootImpl;
+    }
     public boolean fitsSystemWindows() { return mFitsSystemWindows; }
     public void setFitsSystemWindows(boolean fitSystemWindows) { ViewDrawing.setFitsSystemWindows(this, fitSystemWindows); }
     public boolean getFitsSystemWindows() { return mFitsSystemWindows; }
@@ -798,8 +851,17 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public void forceLayout() { ViewGeometry.forceLayout(this); }
     // Posting.
     public void postInvalidate() { post(new Runnable() { public void run() { invalidate(); } }); }
-    public void postOnAnimation(Runnable action) { post(action); }
-    public void postOnAnimationDelayed(Runnable action, long delayMillis) { postDelayed(action, delayMillis); }
+    public void postOnAnimation(Runnable action) {
+        if (action != null) {
+            Choreographer.getInstance().postCallback(Choreographer.CALLBACK_ANIMATION, action, this);
+        }
+    }
+    public void postOnAnimationDelayed(Runnable action, long delayMillis) {
+        if (action != null) {
+            Choreographer.getInstance().postCallbackDelayed(
+                    Choreographer.CALLBACK_ANIMATION, action, this, Math.max(0L, delayMillis));
+        }
+    }
     // Layout direction: left-to-right only.
     public static final int LAYOUT_DIRECTION_LTR = 0;
     public static final int LAYOUT_DIRECTION_RTL = 1;
@@ -1035,6 +1097,17 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public void invalidateOutline() { }
     public void setOutlineAmbientShadowColor(int color) { }
     public void setOutlineSpotShadowColor(int color) { }
+
+    private static final java.util.concurrent.atomic.AtomicLong sNextDrawingId =
+            new java.util.concurrent.atomic.AtomicLong(1L);
+    private long mUniqueDrawingId;
+
+    public long getUniqueDrawingId() {
+        if (mUniqueDrawingId == 0L) {
+            mUniqueDrawingId = sNextDrawingId.getAndIncrement();
+        }
+        return mUniqueDrawingId;
+    }
     public android.animation.StateListAnimator getStateListAnimator() { return mStateListAnimator; }
     public void setStateListAnimator(android.animation.StateListAnimator stateListAnimator) { ViewGeometry.setStateListAnimator(this, stateListAnimator); }
     // ------------------------------------------------------------------------------------
@@ -1184,8 +1257,10 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public void postInvalidateDelayed(long delayMilliseconds) { postDelayed(new Runnable() { public void run() { invalidate(); } }, delayMilliseconds); }
     public void postInvalidateDelayed(long delayMilliseconds, int left, int top, int right,
             int bottom) { ViewGeometry.postInvalidateDelayed(this, delayMilliseconds, left, top, right, bottom); }
-    public void postInvalidateOnAnimation() { postInvalidate(); }
-    public void postInvalidateOnAnimation(int left, int top, int right, int bottom) { postInvalidate(); }
+    public void postInvalidateOnAnimation() {
+        postOnAnimation(new Runnable() { public void run() { invalidate(); } });
+    }
+    public void postInvalidateOnAnimation(int left, int top, int right, int bottom) { postInvalidateOnAnimation(); }
     // ------------------------------------------------------------------------------------
     // Drawable state and Drawable.Callback.
     protected static final int[] EMPTY_STATE_SET = {};
@@ -1364,7 +1439,7 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public int getNextClusterForwardId() { return mNextClusterForwardId; }
     public void setNextClusterForwardId(int id) { mNextClusterForwardId = id; }
     public OnFocusChangeListener getOnFocusChangeListener() { return mOnFocusChangeListener; }
-    public int getFocusable() { return mFocusable ? FOCUSABLE : NOT_FOCUSABLE; }
+    public int getFocusable() { return mFocusableMode; }
     public boolean requestFocus(int direction) { return requestFocus(direction, null); }
     public boolean requestFocus(int direction, android.graphics.Rect previouslyFocusedRect) { return ViewInteraction.requestFocus(this, direction, previouslyFocusedRect); }
     public final boolean requestFocusFromTouch() { return requestFocus(FOCUS_DOWN); }
@@ -1478,9 +1553,21 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public boolean dispatchNestedPreFling(float velocityX, float velocityY) { return ViewInteraction.dispatchNestedPreFling(this, velocityX, velocityY); }
     public boolean dispatchNestedPrePerformAccessibilityAction(int action, Bundle arguments) { return ViewInteraction.dispatchNestedPrePerformAccessibilityAction(this, action, arguments); }
     // ------------------------------------------------------------------------------------
+    public static final int AUTOFILL_TYPE_NONE = 0;
+    public static final int AUTOFILL_TYPE_TEXT = 1;
+    public static final int AUTOFILL_TYPE_TOGGLE = 2;
+    public static final int AUTOFILL_TYPE_LIST = 3;
+    public static final int AUTOFILL_TYPE_DATE = 4;
+
+    private static final java.util.concurrent.atomic.AtomicInteger sNextAutofillViewId =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+
     // Accessibility, autofill and text/layout direction bookkeeping.
     int mImportantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO;
     int mImportantForAutofill = IMPORTANT_FOR_AUTOFILL_AUTO;
+    android.view.autofill.AutofillId mAutofillId;
+    String[] mAutofillHints;
+    android.view.contentcapture.ContentCaptureSession mContentCaptureSession;
     int mAccessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_NONE;
     int mAccessibilityTraversalBefore = NO_ID;
     int mAccessibilityTraversalAfter = NO_ID;
@@ -1497,7 +1584,30 @@ public class View implements KeyEvent.Callback, android.graphics.drawable.Drawab
     public int getImportantForAutofill() { return mImportantForAutofill; }
     public void setImportantForAutofill(int mode) { mImportantForAutofill = mode; }
     public boolean isImportantForAutofill() { return ViewInteraction.isImportantForAutofill(this); }
-    public void setAutofillHints(String... autofillHints) { }
+    public android.view.autofill.AutofillId getAutofillId() {
+        if (mAutofillId == null) {
+            mAutofillId = new android.view.autofill.AutofillId(sNextAutofillViewId.getAndIncrement());
+        }
+        return mAutofillId;
+    }
+    public void setAutofillId(android.view.autofill.AutofillId id) { mAutofillId = id; }
+    public int getAutofillType() { return AUTOFILL_TYPE_NONE; }
+    public String[] getAutofillHints() { return mAutofillHints; }
+    public void setAutofillHints(String... autofillHints) { mAutofillHints = autofillHints; }
+    public android.view.autofill.AutofillValue getAutofillValue() { return null; }
+    public void autofill(android.view.autofill.AutofillValue value) { }
+    public void autofill(android.util.SparseArray<android.view.autofill.AutofillValue> values) { }
+    public void dispatchProvideAutofillStructure(ViewStructure structure, int flags) {
+        onProvideAutofillStructure(structure, flags);
+    }
+    public void onProvideAutofillStructure(ViewStructure structure, int flags) { }
+    public void onProvideAutofillVirtualStructure(ViewStructure structure, int flags) { }
+    public android.view.contentcapture.ContentCaptureSession getContentCaptureSession() {
+        return mContentCaptureSession;
+    }
+    public void setContentCaptureSession(android.view.contentcapture.ContentCaptureSession session) {
+        mContentCaptureSession = session;
+    }
     public AccessibilityDelegate getAccessibilityDelegate() { return mAccessibilityDelegate; }
     public CharSequence getAccessibilityClassName() { return View.class.getName(); }
     public int getAccessibilityLiveRegion() { return mAccessibilityLiveRegion; }

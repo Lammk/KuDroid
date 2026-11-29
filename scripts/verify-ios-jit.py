@@ -24,6 +24,26 @@ def dependencies(data):
     return result
 
 
+def embedded_dex_address(data, dex):
+    assert data[:4] == b"\xcf\xfa\xed\xfe", "expected arm64 Mach-O"
+    offset = data.find(dex)
+    assert offset >= 0, "tested framework DEX missing"
+    assert data.find(dex, offset + 1) < 0, "ambiguous embedded framework DEX"
+    position = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, position)
+        assert size >= 8 and position + size <= len(data), "invalid load command"
+        if command == 0x19:
+            assert size >= 72, "invalid segment command"
+            address, _, file_offset, file_size = struct.unpack_from("<QQQQ", data, position + 24)
+            if file_offset <= offset and offset + len(dex) <= file_offset + file_size:
+                address += offset - file_offset
+                assert address % 4 == 0, "embedded framework DEX header is not four-byte aligned"
+                return address
+        position += size
+    raise AssertionError("embedded framework DEX is outside mapped segments")
+
+
 def verify(ipa, signing_identifier=None):
     root = Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(ipa) as archive:
@@ -82,7 +102,7 @@ def verify(ipa, signing_identifier=None):
         assert len(setup) == 1
         assert setup[0]["CFBundleURLSchemes"] == ["kudroid-jit-" + pairing_identifier.replace(".", "-").lower()]
         dex = (root / "framework/build/framework.dex").read_bytes()
-        assert dex in main, "tested framework DEX missing"
+        dex_address = embedded_dex_address(main, dex)
         launcher = archive.read(parent + "StandaloneLauncher.bin")
         assert launcher == b"KUDLCH01" + main, "exported launcher does not match the current executable"
         return {"main_bundle": info["CFBundleIdentifier"], "helper_bundle": child["CFBundleIdentifier"],
@@ -90,6 +110,7 @@ def verify(ipa, signing_identifier=None):
                 "main_links_stikjit": False, "helper_links_stikjit": True,
                 "framework_bundles_verified": len(frameworks),
                 "pairing_metadata_bundle": pairing_identifier,
+                "dex_vm_address": hex(dex_address),
                 "dex_sha256": hashlib.sha256(dex).hexdigest(), "ipa_sha256": hashlib.sha256(Path(ipa).read_bytes()).hexdigest()}
 
 

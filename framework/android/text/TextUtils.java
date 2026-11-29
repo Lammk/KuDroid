@@ -101,4 +101,64 @@ public class TextUtils {
         }
         return -1;
     }
+
+    /** Copies s[start, end) into dest at destoff. */
+    public static void getChars(CharSequence s, int start, int end, char[] dest, int destoff) {
+        if (s instanceof String) {
+            ((String) s).getChars(start, end, dest, destoff);
+        } else if (s instanceof GetChars) {
+            ((GetChars) s).getChars(start, end, dest, destoff);
+        } else {
+            for (int i = start; i < end; i++) dest[destoff++] = s.charAt(i);
+        }
+    }
+
+    public static final int CAP_MODE_CHARACTERS = 0x00001000;
+    public static final int CAP_MODE_WORDS = 0x00002000;
+    public static final int CAP_MODE_SENTENCES = 0x00004000;
+
+    /** Capitalization the keyboard should apply at |off|, limited to |reqModes|. */
+    public static int getCapsMode(CharSequence cs, int off, int reqModes) {
+        if (off < 0) return 0;
+        int mode = 0;
+        if ((reqModes & CAP_MODE_CHARACTERS) != 0) mode |= CAP_MODE_CHARACTERS;
+        if ((reqModes & (CAP_MODE_WORDS | CAP_MODE_SENTENCES)) == 0) return mode;
+        // Step back over opening quotes and brackets.
+        int i = off;
+        while (i > 0) {
+            final char c = cs.charAt(i - 1);
+            if (c != '"' && c != '\'' && Character.getType(c) != Character.START_PUNCTUATION) break;
+            i--;
+        }
+        int j = i;
+        while (j > 0 && (cs.charAt(j - 1) == ' ' || cs.charAt(j - 1) == '\t')) j--;
+        if (j == 0 || cs.charAt(j - 1) == '\n') return mode | CAP_MODE_WORDS | CAP_MODE_SENTENCES;
+        if ((reqModes & CAP_MODE_SENTENCES) == 0) {
+            return i != j ? mode | CAP_MODE_WORDS : mode;
+        }
+        if (i == j) return mode;
+        // After spaces: a word starts; a sentence starts when the text before ends with . ? !
+        mode |= CAP_MODE_WORDS & reqModes;
+        int k = j;
+        while (k > 0) {
+            final char c = cs.charAt(k - 1);
+            if (c != '"' && c != '\'' && Character.getType(c) != Character.END_PUNCTUATION) break;
+            k--;
+        }
+        if (k > 0) {
+            final char c = cs.charAt(k - 1);
+            if (c == '.' || c == '?' || c == '!') {
+                // "e.g." style abbreviations: a period after a single letter that follows a period.
+                if (c == '.') {
+                    for (int m = k - 2; m >= 0; m--) {
+                        final char p = cs.charAt(m);
+                        if (p == '.') return mode;
+                        if (!Character.isLetter(p)) break;
+                    }
+                }
+                return mode | CAP_MODE_SENTENCES;
+            }
+        }
+        return mode;
+    }
 }

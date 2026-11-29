@@ -106,9 +106,8 @@ DexValue DexReflect::Invoke(DexMethod* method, DexObject* receiver, const DexVal
     DexValue result;
     if (method == nullptr) return result;
 
-    // Method.invoke uses dynamic dispatch; validate the receiver class.
-    if (!method->IsStatic() && receiver != nullptr && linker_ != nullptr &&
-        method->vtable_index != DexMethod::kInvalidVTableIndex) {
+    // Method.invoke uses dynamic dispatch for non-direct (class and interface) methods.
+    if (!method->IsDirect() && receiver != nullptr && linker_ != nullptr) {
         if (DexClass* receiver_class = linker_->ClassOfObject(receiver)) {
             if (DexMethod* found =
                     receiver_class->FindVirtualMethod(method->name, method->signature)) {

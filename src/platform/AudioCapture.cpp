@@ -37,6 +37,7 @@ struct Recorder {
     int32_t sampleRate = 0;
     int32_t channels = 0;
 
+    std::mutex controlMtx;
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<int16_t> ring;
@@ -212,6 +213,7 @@ extern "C" int64_t bionic_kudroid_audiorecord_create(int32_t sampleRateInHz, int
 extern "C" int32_t bionic_kudroid_audiorecord_start(int64_t handle) {
     const auto rec = find_recorder(handle);
     if (!rec) return kErrorInvalidOperation;
+    std::lock_guard<std::mutex> control(rec->controlMtx);
     {
         std::lock_guard<std::mutex> lock(rec->mtx);
         if (rec->released) return kErrorInvalidOperation;
@@ -245,6 +247,7 @@ extern "C" int32_t bionic_kudroid_audiorecord_start(int64_t handle) {
 extern "C" int32_t bionic_kudroid_audiorecord_stop(int64_t handle) {
     const auto rec = find_recorder(handle);
     if (!rec) return kErrorInvalidOperation;
+    std::lock_guard<std::mutex> control(rec->controlMtx);
     {
         std::lock_guard<std::mutex> lock(rec->mtx);
         if (!rec->recording) return 0;
@@ -309,14 +312,17 @@ extern "C" int32_t bionic_kudroid_audiorecord_release(int64_t handle) {
         g_recorders.erase(it);
     }
     {
-        std::lock_guard<std::mutex> lock(rec->mtx);
-        rec->recording = false;
-        rec->released = true;
-    }
-    rec->cv.notify_all();
+        std::lock_guard<std::mutex> control(rec->controlMtx);
+        {
+            std::lock_guard<std::mutex> lock(rec->mtx);
+            rec->recording = false;
+            rec->released = true;
+        }
+        rec->cv.notify_all();
 #if defined(__APPLE__)
-    close_queue(rec);
+        close_queue(rec);
 #endif
+    }
     if (g_openRecorders.fetch_sub(1) == 1) {
 #if defined(__APPLE__)
         apple_set_session_record(false);

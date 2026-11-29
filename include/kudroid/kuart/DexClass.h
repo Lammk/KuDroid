@@ -47,6 +47,7 @@ struct DexMethod {
 
     const art::DexFile* dex_file = nullptr;
     const art::dex::CodeItem* code_item = nullptr;
+    const char* shorty = nullptr;
 
     uint16_t registers_size = 0;
     uint16_t ins_size = 0;   // number of parameter registers (including `this`)
@@ -61,6 +62,9 @@ struct DexMethod {
 
     // Linked native function pointer (RegisterNatives or dlsym).
     void* native_fn = nullptr;
+    // Cached LibCore dispatch handler (0 = unprobed, -1 = JNI fallback, 1 = cached fn).
+    mutable void* libcore_fn = nullptr;
+    mutable int8_t libcore_state = 0;
 
     // ── JIT state ──
     //
@@ -72,6 +76,12 @@ struct DexMethod {
     uint32_t call_count = 0;
     // Cache the name-based telemetry decision; shallow calls always trace.
     mutable uint8_t telemetry_kind = 0;
+
+    // Bodies that run without a frame (empty, field getter, field setter), classified on
+    // first use by the interpreter. 0 = not classified yet.
+    mutable uint8_t trivial_kind = 0;
+    mutable uint8_t trivial_opcode = 0;
+    mutable DexField* trivial_field = nullptr;
 
     // Compiled entry point, or null. `jit_state` distinguishes "not tried yet" from
     // "tried and refused", so a method the compiler declined is not re-attempted on
@@ -97,15 +107,17 @@ class DexClass {
 public:
     enum class Status {
         kNotLoaded,
-        kLoaded,      // field/methods parsed from DEX
-        kLinked,      // field layout and vtable computed
-        kInitialized, // <clinit> has executed
+        kLoaded,       // field/methods parsed from DEX
+        kLinked,       // field layout and vtable computed
+        kInitializing, // <clinit> currently running on init_tid
+        kInitialized,  // <clinit> has executed
         kError,
     };
 
     const char* descriptor = nullptr;  // "Lcom/foo/Bar;"
     uint32_t access_flags = 0;
     Status status = Status::kNotLoaded;
+    uint32_t init_tid = 0;
     // Set by the first EnsureInitialized caller; prevents a second <clinit>.
     std::atomic<bool> initialization_started{false};
 

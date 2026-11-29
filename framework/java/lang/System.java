@@ -113,4 +113,15 @@ public final class System {
 
     public static void setErr(java.io.PrintStream stream) {
     }
+
+    public static void setIn(java.io.InputStream stream) {
+    }
+
+    public static synchronized void setProperties(java.util.Properties props) {
+        properties = props;
+    }
+
+    public static SecurityManager getSecurityManager() {
+        return null;
+    }
 }

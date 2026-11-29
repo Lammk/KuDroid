@@ -39,6 +39,7 @@ public final class ActivityThread {
     /** Framework classes the launch attempt found missing; shown in the fallback UI. */
     private java.util.ArrayList<String> mFrameworkGaps = new java.util.ArrayList<String>();
     private H mH;
+    private int mPendingActivityStarts;
     private final java.util.ArrayList<Activity> mBackStack = new java.util.ArrayList<Activity>();
     private final java.util.IdentityHashMap<Activity, ResultTarget> mResultTargets =
             new java.util.IdentityHashMap<Activity, ResultTarget>();
@@ -66,6 +67,24 @@ public final class ActivityThread {
     }
 
     private static native void kudroid_note_java_paused();
+    private static native void nativeSetHardwareSurfacesVisible(boolean visible);
+
+    private void syncHardwareSurfaceVisibility() {
+        Activity top = mInitialActivity;
+        boolean visible = true;
+        if (top != null && !top.usesHardwareSurface()
+                && !top.isTranslucentOrFloating() && top.getContentView() != null) {
+            for (int i = mBackStack.size() - 1; i >= 0; --i) {
+                if (mBackStack.get(i).usesHardwareSurface()) {
+                    visible = false;
+                    break;
+                }
+            }
+        }
+        try {
+            nativeSetHardwareSurfacesVisible(visible);
+        } catch (Throwable ignored) {}
+    }
 
     /** The app's AppComponentFactory, when the manifest declares one. */
     private AppComponentFactory mComponentFactory;
@@ -236,7 +255,14 @@ public final class ActivityThread {
         if (!thread.mH.sendEmptyMessage(LOW_MEMORY)) sLowMemoryQueued = false;
     }
 
+    // Host warnings arrive in bursts; one pressure episode reports once, as on Android.
+    private static final long LOW_MEMORY_EPISODE_MS = 30000;
+    private long mLastLowMemoryAt = -LOW_MEMORY_EPISODE_MS;
+
     private void handleLowMemory() {
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - mLastLowMemoryAt < LOW_MEMORY_EPISODE_MS) return;
+        mLastLowMemoryAt = now;
         java.util.ArrayList<android.content.ComponentCallbacks> callbacks =
                 new java.util.ArrayList<android.content.ComponentCallbacks>();
         if (mApplication != null) callbacks.add(mApplication);
@@ -247,8 +273,13 @@ public final class ActivityThread {
         for (android.content.ContentProvider provider :
                 android.content.LocalContentProviders.snapshot()) callbacks.add(provider);
         android.util.Log.i("ActivityThread", "Dispatching low-memory callbacks: " + callbacks.size());
+        // Android raises the trim level before the last-resort onLowMemory.
         for (android.content.ComponentCallbacks callback : callbacks) {
             if (callback instanceof Activity && ((Activity) callback).isDestroyed()) continue;
+            if (callback instanceof android.content.ComponentCallbacks2) {
+                ((android.content.ComponentCallbacks2) callback).onTrimMemory(
+                        android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+            }
             callback.onLowMemory();
         }
     }
@@ -431,6 +462,7 @@ public final class ActivityThread {
             android.view.inputmethod.InputMethodManager ime =
                     android.view.inputmethod.InputMethodManager.getInstance();
             if (ime.isSoftInputVisible() && ime.hideSoftInputFromWindow(null, 0)) return;
+            if (android.view.WindowOverlayHost.dispatchBackPressed()) return;
             activity.dispatchKeyEvent(down);
             activity.dispatchKeyEvent(up);
         }
@@ -454,20 +486,45 @@ public final class ActivityThread {
             return;
         }
         if (activity != mInitialActivity) {
-            if (mBackStack.remove(activity)) activity.performDestroy();
+            if (mBackStack.remove(activity)) {
+                if (activity.isStarted()) activity.performStop();
+                updateViewSurfaces(activity.getWindow().getDecorView(), false);
+                activity.getWindow().dispatchSurfaceDestroyed();
+                activity.performDestroy();
+                syncHardwareSurfaceVisibility();
+            }
             deliverResumedActivityResults();
             return;
         }
-        if (mBackStack.isEmpty()) { handleDestroyActivity(); return; }
+        if (mBackStack.isEmpty()) {
+            // Keep the main Looper alive when a replacement activity start is already queued.
+            if (mPendingActivityStarts > 0) {
+                if (activity.hasWindowFocus()) activity.performWindowFocusChanged(false);
+                if (activity.isResumed()) activity.performPause();
+                if (activity.isStarted()) activity.performStop();
+                updateViewSurfaces(activity.getWindow().getDecorView(), false);
+                activity.getWindow().dispatchSurfaceDestroyed();
+                activity.performDestroy();
+                mInitialActivity = null;
+                mInitialActivityName = null;
+                return;
+            }
+            handleDestroyActivity();
+            return;
+        }
         if (activity.hasWindowFocus()) activity.performWindowFocusChanged(false);
         if (activity.isResumed()) activity.performPause();
         if (activity.isStarted()) activity.performStop();
+        updateViewSurfaces(activity.getWindow().getDecorView(), false);
         activity.getWindow().dispatchSurfaceDestroyed();
         activity.performDestroy();
         Activity previous = mBackStack.remove(mBackStack.size() - 1);
         mInitialActivity = previous;
         mInitialActivityName = previous.getClass().getName();
-        previous.performRestart();
+        if (previous.getRequestedOrientation() != Activity.SCREEN_ORIENTATION_UNSPECIFIED) {
+            previous.setRequestedOrientation(previous.getRequestedOrientation());
+        }
+        if (!previous.isStarted()) previous.performRestart();
         handleResumeActivity();
     }
 
@@ -609,11 +666,15 @@ public final class ActivityThread {
             Looper.resetMainLooperForRelaunch();
             android.view.Choreographer.resetForRelaunch();
         }
+        android.view.WindowOverlayHost.clearAll();
         sPendingMoveMsg = null;
         sLastDownTime = 0;
         sCurrentActivityThread = null;
         sPackageName = "";
 
+        try {
+            nativeSetHardwareSurfacesVisible(true);
+        } catch (Throwable ignored) {}
         try {
             Thread.setDefaultUncaughtExceptionHandler(new CrashHandler());
 
@@ -654,6 +715,7 @@ public final class ActivityThread {
                 t.printStackTrace();
             }
         } finally {
+            android.view.WindowOverlayHost.clearAll();
             android.view.Choreographer.resetForRelaunch();
             Looper.resetMainLooperForRelaunch();
             sPendingMoveMsg = null;
@@ -965,14 +1027,20 @@ public final class ActivityThread {
                 // are delivered only after this pass has produced real view bounds.
                 mInitialActivity.renderViewHierarchy();
                 dispatchSurfaceCallbacks(mInitialActivity);
-                mInitialActivity.performWindowFocusChanged(true);
+                syncHardwareSurfaceVisibility();
+                if (!mInitialActivity.hasWindowFocus()) {
+                    mInitialActivity.performWindowFocusChanged(true);
+                }
                 if (mH != null) {
                     mH.post(new Runnable() {
                         @Override
                         public void run() {
                             if (mInitialActivity != null) {
                                 dispatchSurfaceCallbacks(mInitialActivity);
-                                mInitialActivity.performWindowFocusChanged(true);
+                                syncHardwareSurfaceVisibility();
+                                if (!mInitialActivity.hasWindowFocus()) {
+                                    mInitialActivity.performWindowFocusChanged(true);
+                                }
                             }
                         }
                     });
@@ -1025,7 +1093,7 @@ public final class ActivityThread {
 
             updateViewSurfaces(window.getDecorView(), window.hasSurface());
             window.dispatchSurfaceReady();
-            activity.performWindowFocusChanged(true);
+            if (!activity.hasWindowFocus()) activity.performWindowFocusChanged(true);
         } catch (Throwable st) {
             android.util.Log.e("ActivityThread", "NON-FATAL surface callback: " + st.toString());
         }
@@ -1142,8 +1210,10 @@ public final class ActivityThread {
                 deliverActivityResults(mInitialActivity);
                 if (mInitialActivity.isFinishing()) return;
                 if (!mInitialActivity.isResumed()) mInitialActivity.performResume();
+                syncHardwareSurfaceVisibility();
                 mInitialActivity.renderViewHierarchy();
                 dispatchSurfaceCallbacks(mInitialActivity);
+                syncHardwareSurfaceVisibility();
                 if (!mInitialActivity.hasWindowFocus()) {
                     mInitialActivity.performWindowFocusChanged(true);
                 }
@@ -1221,10 +1291,14 @@ public final class ActivityThread {
             target = sPackageName + "." + target;
         }
         final String resolvedTarget = target;
+        final boolean asyncStart = (mH != null);
         android.util.Log.i("ActivityThread", "Transitioning to target Activity: " + resolvedTarget);
         Runnable r = new Runnable() {
             @Override
             public void run() {
+                if (asyncStart && mPendingActivityStarts > 0) {
+                    mPendingActivityStarts--;
+                }
                 Activity previous = mInitialActivity;
                 Activity next = null;
                 boolean previousStopped = false;
@@ -1232,6 +1306,9 @@ public final class ActivityThread {
                     Class<?> nextClass = Class.forName(resolvedTarget);
                     if (!Activity.class.isAssignableFrom(nextClass)) {
                         android.util.Log.e("ActivityThread", "Target class is not an Activity: " + resolvedTarget);
+                        if (mInitialActivity == null && mBackStack.isEmpty() && mPendingActivityStarts == 0) {
+                            handleDestroyActivity();
+                        }
                         return;
                     }
                     next = mComponentFactory != null
@@ -1247,11 +1324,23 @@ public final class ActivityThread {
                             mResultTargets.put(next, new ResultTarget(from, requestCode));
                         }
                     }
+                    final boolean nextTranslucent = next.isTranslucentOrFloating();
                     if (previous != null) {
-                        previousStopped = true;
                         if (previous.hasWindowFocus()) previous.performWindowFocusChanged(false);
                         if (previous.isResumed()) previous.performPause();
-                        if (previous.isStarted()) previous.performStop();
+                        if (!nextTranslucent && previous.isStarted()) {
+                            previousStopped = true;
+                            previous.performStop();
+                        }
+                    }
+                    final boolean destroyPrevious = previous != null && (previous.isFinishing()
+                            || (previous.getIntent().getFlags() & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0);
+                    if (destroyPrevious) {
+                        if (previous.isStarted()) {
+                            previousStopped = true;
+                            previous.performStop();
+                        }
+                        updateViewSurfaces(previous.getWindow().getDecorView(), false);
                         previous.getWindow().dispatchSurfaceDestroyed();
                     }
                     mInitialActivity = next;
@@ -1260,13 +1349,19 @@ public final class ActivityThread {
                     if (!next.isFinishing()) next.performStart();
                     if (!next.isFinishing()) next.performResume();
                     if (!next.isFinishing()) {
+                        syncHardwareSurfaceVisibility();
                         next.renderViewHierarchy();
                         dispatchSurfaceCallbacks(next);
-                        next.performWindowFocusChanged(true);
+                        syncHardwareSurfaceVisibility();
+                        if (!next.hasWindowFocus()) next.performWindowFocusChanged(true);
                     }
                     if (previous != null) {
-                        if (previous.isFinishing()
-                                || (previous.getIntent().getFlags() & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0) {
+                        if (destroyPrevious || previous.isFinishing()) {
+                            if (!destroyPrevious) {
+                                if (previous.isStarted()) previous.performStop();
+                                updateViewSurfaces(previous.getWindow().getDecorView(), false);
+                                previous.getWindow().dispatchSurfaceDestroyed();
+                            }
                             previous.performDestroy();
                             if (!previous.isFinishing()) {
                                 queueActivityResult(mResultTargets.remove(previous), Activity.RESULT_CANCELED, null);
@@ -1294,8 +1389,8 @@ public final class ActivityThread {
                     }
                     mInitialActivity = previous;
                     mInitialActivityName = previous != null ? previous.getClass().getName() : resolvedTarget;
-                    if (previousStopped && previous != null && !previous.isDestroyed()) {
-                        previous.performRestart();
+                    if (previous != null && !previous.isDestroyed()) {
+                        if (previousStopped && !previous.isStarted()) previous.performRestart();
                         handleResumeActivity();
                     } else if (previous == null) {
                         mInitialActivity = new Activity();
@@ -1304,8 +1399,11 @@ public final class ActivityThread {
                 }
             }
         };
-        if (mH != null) {
-            mH.post(r);
+        if (asyncStart) {
+            mPendingActivityStarts++;
+            if (!mH.post(r)) {
+                mPendingActivityStarts--;
+            }
         } else {
             r.run();
         }
@@ -1339,15 +1437,21 @@ public final class ActivityThread {
             }
             for (int i = mBackStack.size() - 1; i >= 0; i--) {
                 Activity previous = mBackStack.get(i);
+                if (previous.isStarted()) previous.performStop();
+                updateViewSurfaces(previous.getWindow().getDecorView(), false);
                 previous.getWindow().dispatchSurfaceDestroyed();
                 previous.performDestroy();
             }
             mBackStack.clear();
             mResultTargets.clear();
             mPendingResults.clear();
+            mPendingActivityStarts = 0;
         } catch (Throwable t) {
             t.printStackTrace();
         }
+        try {
+            android.view.WindowOverlayHost.clearAll();
+        } catch (Throwable ignored) {}
         try {
             android.view.inputmethod.InputMethodManager.resetForRelaunch();
         } catch (Throwable ignored) {}

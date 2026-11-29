@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,6 +23,7 @@
 #include "kudroid/kuart/DexHeap.h"
 #include "kudroid/kuart/DexObject.h"
 #include "kudroid/kuart/DexString.h"
+#include "kudroid/kuart/ObjectSpace.h"
 
 namespace kudroid {
 namespace kuart {
@@ -47,8 +49,9 @@ public:
         LoaderScope(const LoaderScope&) = delete;
         LoaderScope& operator=(const LoaderScope&) = delete;
     private:
-        DexClassLinker* previous_linker_;
-        uint32_t previous_loader_;
+        DexClassLinker* previous_linker_ = nullptr;
+        uint32_t previous_loader_ = 1;
+        bool changed_ = false;
     };
     uint32_t CurrentLoader() const;
     uint32_t LoaderForPackage(const std::string& package);
@@ -85,6 +88,8 @@ public:
     DexString* InternString(const std::string& utf8);
     DexString* NewString(const char* utf8);
     DexString* NewString(const std::string& utf8);
+    DexClass* StringClass();
+    DexClass* ClassClass();
 
     // Return the java.lang.Class object representing `klass`.
     DexClassObject* GetClassObject(DexClass* klass);
@@ -187,8 +192,14 @@ public:
     // `role` is the noun used in the message ("receiver", "argument 0").
     std::string DescribeBadObject(const DexObject* obj, const char* role) const;
 
+    // Class metadata, descriptors and signatures; never freed.
     DexHeap& heap() { return heap_; }
     const DexHeap& heap() const { return heap_; }
+    // Java objects and the payloads they own.
+    ObjectSpace& objects() { return objects_; }
+    const ObjectSpace& objects() const { return objects_; }
+    // Native string payload owned by a String object.
+    char* AllocStringPayload(size_t bytes);
     const std::vector<std::unique_ptr<const art::DexFile>>& dex_files() const {
         return dex_files_;
     }
@@ -219,6 +230,26 @@ public:
     // bare text "iput" and every occurrence cost a manual debugging round.
     static void LogMissingMember(const char* kind, const std::string& detail);
 
+    bool TryGetDeclaredAnnotations(const void* key, std::vector<DexObject*>* out) const {
+        if (key == nullptr || out == nullptr) return false;
+        std::lock_guard<std::mutex> lock(annotations_mutex_);
+        auto it = declared_annotations_cache_.find(key);
+        if (it == declared_annotations_cache_.end()) return false;
+        *out = it->second;
+        return true;
+    }
+
+    // Every object the linker keeps alive: static reference fields of every class, class
+    // objects, interned strings and the annotation cache. Call with the VM lock held.
+    void VisitRoots(const std::function<void(DexObject*)>& visit) const;
+
+    std::vector<DexObject*> CacheDeclaredAnnotations(const void* key,
+                                                     std::vector<DexObject*> items) {
+        std::lock_guard<std::mutex> lock(annotations_mutex_);
+        auto inserted = declared_annotations_cache_.emplace(key, std::move(items));
+        return inserted.first->second;
+    }
+
 private:
     DexClass* FindClassImpl(const char* descriptor, bool allow_stub);
     DexClass* LoadClassFromDexFile(const art::DexFile& dex_file,
@@ -230,6 +261,7 @@ private:
     static uint32_t FieldSizeForDescriptor(const char* descriptor);
 
     DexHeap heap_;
+    ObjectSpace objects_;
     // Destroy DEX views before their backing storage.
     std::vector<std::vector<uint8_t>> owned_dex_bytes_;
     std::vector<std::unique_ptr<const art::DexFile>> dex_files_;
@@ -243,13 +275,18 @@ private:
     // from native code. A set of pointers rather than a scan of classes_ because
     // GetMethodID is on the hot path of JNI-heavy startup.
     std::unordered_set<const DexClass*> live_classes_;
-    mutable std::array<std::atomic<const DexClass*>, 256> registered_class_cache_{};
+    mutable std::array<std::atomic<const DexClass*>, 1024> registered_class_cache_{};
+    std::atomic<DexClass*> string_class_{nullptr};
+    std::atomic<DexClass*> class_class_{nullptr};
+    mutable std::mutex strings_mutex_;
     // Synthesised proxy classes, keyed by their interface set so that repeated
     // newProxyInstance calls for the same interfaces share one class.
     std::unordered_map<std::string, DexClass*> proxy_classes_;
     // FindClassImpl mutates classes_/live_classes_/loading_; class loading is
     // reentrant (superclass/interface), so serialize it with a recursive lock.
-    std::recursive_mutex class_load_mutex_;
+    mutable std::recursive_mutex class_load_mutex_;
+    mutable std::mutex annotations_mutex_;
+    std::unordered_map<const void*, std::vector<DexObject*>> declared_annotations_cache_;
     std::vector<std::string> loading_;
     std::string last_error_;
 };

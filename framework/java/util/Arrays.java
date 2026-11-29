@@ -19,10 +19,31 @@ public final class Arrays {
         }
     }
 
+    public static void fill(int[] a, int fromIndex, int toIndex, int value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
+    }
+
     public static void fill(long[] a, long value) {
         for (int i = 0; i < a.length; i++) {
             a[i] = value;
         }
+    }
+
+    public static void fill(long[] a, int fromIndex, int toIndex, long value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
+    }
+
+    public static void fill(short[] a, short value) {
+        for (int i = 0; i < a.length; i++) {
+            a[i] = value;
+        }
+    }
+
+    public static void fill(short[] a, int fromIndex, int toIndex, short value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
     }
 
     public static void fill(byte[] a, byte value) {
@@ -31,10 +52,20 @@ public final class Arrays {
         }
     }
 
+    public static void fill(byte[] a, int fromIndex, int toIndex, byte value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
+    }
+
     public static void fill(char[] a, char value) {
         for (int i = 0; i < a.length; i++) {
             a[i] = value;
         }
+    }
+
+    public static void fill(char[] a, int fromIndex, int toIndex, char value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
     }
 
     public static void fill(float[] a, float value) {
@@ -43,16 +74,31 @@ public final class Arrays {
         }
     }
 
+    public static void fill(float[] a, int fromIndex, int toIndex, float value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
+    }
+
     public static void fill(double[] a, double value) {
         for (int i = 0; i < a.length; i++) {
             a[i] = value;
         }
     }
 
+    public static void fill(double[] a, int fromIndex, int toIndex, double value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
+    }
+
     public static void fill(boolean[] a, boolean value) {
         for (int i = 0; i < a.length; i++) {
             a[i] = value;
         }
+    }
+
+    public static void fill(boolean[] a, int fromIndex, int toIndex, boolean value) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        for (int i = fromIndex; i < toIndex; i++) a[i] = value;
     }
 
     public static void fill(Object[] a, Object value) {
@@ -78,6 +124,12 @@ public final class Arrays {
 
     public static long[] copyOf(long[] a, int newLength) {
         long[] out = new long[newLength];
+        System.arraycopy(a, 0, out, 0, Math.min(a.length, newLength));
+        return out;
+    }
+
+    public static short[] copyOf(short[] a, int newLength) {
+        short[] out = new short[newLength];
         System.arraycopy(a, 0, out, 0, Math.min(a.length, newLength));
         return out;
     }
@@ -148,12 +200,57 @@ public final class Arrays {
         return out;
     }
 
+    public static long[] copyOfRange(long[] a, int from, int to) {
+        int length = rangeLength(from, to);
+        long[] out = new long[length];
+        System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
+        return out;
+    }
+
+    public static short[] copyOfRange(short[] a, int from, int to) {
+        int length = rangeLength(from, to);
+        short[] out = new short[length];
+        System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
+        return out;
+    }
+
+    public static float[] copyOfRange(float[] a, int from, int to) {
+        int length = rangeLength(from, to);
+        float[] out = new float[length];
+        System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
+        return out;
+    }
+
+    public static double[] copyOfRange(double[] a, int from, int to) {
+        int length = rangeLength(from, to);
+        double[] out = new double[length];
+        System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
+        return out;
+    }
+
+    public static boolean[] copyOfRange(boolean[] a, int from, int to) {
+        int length = rangeLength(from, to);
+        boolean[] out = new boolean[length];
+        System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
+        return out;
+    }
+
     public static <T> T[] copyOfRange(T[] a, int from, int to) {
         int length = rangeLength(from, to);
         T[] out = (T[]) java.lang.reflect.Array.newInstance(
                 a.getClass().getComponentType(), length);
         System.arraycopy(a, from, out, 0, Math.min(a.length - from, length));
         return out;
+    }
+
+    public static <T, U> T[] copyOfRange(U[] original, int from, int to,
+            Class<? extends T[]> newType) {
+        int length = rangeLength(from, to);
+        T[] copy = ((Object) newType == (Object) Object[].class)
+                ? (T[]) new Object[length]
+                : (T[]) java.lang.reflect.Array.newInstance(newType.getComponentType(), length);
+        System.arraycopy(original, from, copy, 0, Math.min(original.length - from, length));
+        return copy;
     }
 
     private static int rangeLength(int from, int to) {
@@ -222,6 +319,45 @@ public final class Arrays {
         return true;
     }
 
+    public static boolean equals(long[] a, long[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    public static boolean equals(short[] a, short[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    public static boolean equals(boolean[] a, boolean[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    public static boolean equals(float[] a, float[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            if (Float.floatToIntBits(a[i]) != Float.floatToIntBits(b[i])) return false;
+        }
+        return true;
+    }
+
+    public static boolean equals(double[] a, double[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            if (Double.doubleToLongBits(a[i]) != Double.doubleToLongBits(b[i])) return false;
+        }
+        return true;
+    }
+
     public static int hashCode(int[] a) {
         if (a == null) {
             return 0;
@@ -229,6 +365,51 @@ public final class Arrays {
         int h = 1;
         for (int i = 0; i < a.length; i++) {
             h = 31 * h + a[i];
+        }
+        return h;
+    }
+
+    public static int hashCode(long[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (long v : a) h = 31 * h + (int) (v ^ (v >>> 32));
+        return h;
+    }
+
+    public static int hashCode(short[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (short v : a) h = 31 * h + v;
+        return h;
+    }
+
+    public static int hashCode(char[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (char v : a) h = 31 * h + v;
+        return h;
+    }
+
+    public static int hashCode(boolean[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (boolean v : a) h = 31 * h + (v ? 1231 : 1237);
+        return h;
+    }
+
+    public static int hashCode(float[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (float v : a) h = 31 * h + Float.floatToIntBits(v);
+        return h;
+    }
+
+    public static int hashCode(double[] a) {
+        if (a == null) return 0;
+        int h = 1;
+        for (double v : a) {
+            long bits = Double.doubleToLongBits(v);
+            h = 31 * h + (int) (bits ^ (bits >>> 32));
         }
         return h;
     }
@@ -378,33 +559,33 @@ public final class Arrays {
     }
 
     public static int binarySearch(int[] a, int key) {
-        int lo = 0;
-        int hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(int[] a, int fromIndex, int toIndex, int key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
-            if (a[mid] < key) {
-                lo = mid + 1;
-            } else if (a[mid] > key) {
-                hi = mid - 1;
-            } else {
-                return mid;
-            }
+            if (a[mid] < key) lo = mid + 1;
+            else if (a[mid] > key) hi = mid - 1;
+            else return mid;
         }
         return -(lo + 1);
     }
 
     public static int binarySearch(long[] a, long key) {
-        int lo = 0;
-        int hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(long[] a, int fromIndex, int toIndex, long key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
-            if (a[mid] < key) {
-                lo = mid + 1;
-            } else if (a[mid] > key) {
-                hi = mid - 1;
-            } else {
-                return mid;
-            }
+            if (a[mid] < key) lo = mid + 1;
+            else if (a[mid] > key) hi = mid - 1;
+            else return mid;
         }
         return -(lo + 1);
     }
@@ -455,7 +636,12 @@ public final class Arrays {
     }
 
     public static int binarySearch(byte[] a, byte key) {
-        int lo = 0, hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(byte[] a, int fromIndex, int toIndex, byte key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
             if (a[mid] < key) lo = mid + 1;
@@ -466,7 +652,12 @@ public final class Arrays {
     }
 
     public static int binarySearch(char[] a, char key) {
-        int lo = 0, hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(char[] a, int fromIndex, int toIndex, char key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
             if (a[mid] < key) lo = mid + 1;
@@ -477,7 +668,12 @@ public final class Arrays {
     }
 
     public static int binarySearch(short[] a, short key) {
-        int lo = 0, hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(short[] a, int fromIndex, int toIndex, short key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
             if (a[mid] < key) lo = mid + 1;
@@ -488,22 +684,34 @@ public final class Arrays {
     }
 
     public static int binarySearch(float[] a, float key) {
-        int lo = 0, hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(float[] a, int fromIndex, int toIndex, float key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
-            if (a[mid] < key) lo = mid + 1;
-            else if (a[mid] > key) hi = mid - 1;
+            int cmp = Float.compare(a[mid], key);
+            if (cmp < 0) lo = mid + 1;
+            else if (cmp > 0) hi = mid - 1;
             else return mid;
         }
         return -(lo + 1);
     }
 
     public static int binarySearch(double[] a, double key) {
-        int lo = 0, hi = a.length - 1;
+        return binarySearch(a, 0, a.length, key);
+    }
+
+    public static int binarySearch(double[] a, int fromIndex, int toIndex, double key) {
+        rangeCheck(a.length, fromIndex, toIndex);
+        int lo = fromIndex, hi = toIndex - 1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
-            if (a[mid] < key) lo = mid + 1;
-            else if (a[mid] > key) hi = mid - 1;
+            int cmp = Double.compare(a[mid], key);
+            if (cmp < 0) lo = mid + 1;
+            else if (cmp > 0) hi = mid - 1;
             else return mid;
         }
         return -(lo + 1);

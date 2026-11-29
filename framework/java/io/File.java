@@ -51,6 +51,10 @@ public class File implements Comparable<File> {
         return path;
     }
 
+    public java.nio.file.Path toPath() {
+        return java.nio.file.Paths.get(path);
+    }
+
     public String getAbsolutePath() {
         return isAbsolute() ? path : join(System.getProperty("user.dir"), path);
     }

@@ -1,11 +1,27 @@
 #include "kudroid/kuart/DexClass.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace kudroid {
 namespace kuart {
 
+extern std::atomic<uint64_t> g_fastVirtualGeneration;
+
 namespace {
+
+constexpr size_t kSubClassCacheSlots = 512;
+struct SubClassCacheSlot {
+    const DexClass* sub = nullptr;
+    const DexClass* super = nullptr;
+    bool result = false;
+};
+struct SubClassTlsCache {
+    uint64_t generation = 0;
+    SubClassCacheSlot slots[kSubClassCacheSlots];
+};
+thread_local SubClassTlsCache t_subclass_cache;
 
 bool NameAndSigMatch(const DexMethod& m, const char* name, const char* signature) {
     if (std::strcmp(m.name, name) != 0) return false;
@@ -87,10 +103,15 @@ DexMethod* DexClass::FindVirtualMethod(const char* name, const char* signature) 
 }
 
 DexMethod* DexClass::FindDirectMethod(const char* name, const char* signature) {
+    // Constructors and class initializers are never inherited from superclasses.
+    const bool non_inherited =
+        name != nullptr &&
+        (std::strcmp(name, "<init>") == 0 || std::strcmp(name, "<clinit>") == 0);
     for (DexClass* k = this; k != nullptr; k = k->superclass) {
         for (DexMethod& m : k->direct_methods) {
             if (NameAndSigMatch(m, name, signature)) return &m;
         }
+        if (non_inherited) break;
     }
     return nullptr;
 }
@@ -135,12 +156,29 @@ DexField* DexClass::FindStaticField(const char* name, const char* type_descripto
 
 bool DexClass::IsSubClassOf(const DexClass* other) const {
     if (other == nullptr) return false;
-    if (this == other) return true;
+    if (this == other || superclass == other) return true;
+
+    const uint64_t gen = g_fastVirtualGeneration.load(std::memory_order_relaxed);
+    if (t_subclass_cache.generation != gen) {
+        std::fill_n(t_subclass_cache.slots, kSubClassCacheSlots, SubClassCacheSlot{});
+        t_subclass_cache.generation = gen;
+    }
+    const size_t slot_idx = ((reinterpret_cast<uintptr_t>(this) >> 4) ^
+                             (reinterpret_cast<uintptr_t>(other) * 31u)) %
+                            kSubClassCacheSlots;
+    SubClassCacheSlot& cached = t_subclass_cache.slots[slot_idx];
+    if (cached.sub == this && cached.super == other) return cached.result;
+
+    auto remember = [&](bool res) {
+        cached = SubClassCacheSlot{this, other, res};
+        return res;
+    };
 
     // java.lang.Object is the universal superclass of all reference types and arrays.
     if (!is_primitive && other->descriptor != nullptr &&
+        other->descriptor[0] == 'L' &&
         std::strcmp(other->descriptor, "Ljava/lang/Object;") == 0) {
-        return true;
+        return remember(true);
     }
 
     // Arrays implement Cloneable & Serializable, and are covariant for reference components.
@@ -148,38 +186,38 @@ bool DexClass::IsSubClassOf(const DexClass* other) const {
         if (other->descriptor != nullptr &&
             (std::strcmp(other->descriptor, "Ljava/lang/Cloneable;") == 0 ||
              std::strcmp(other->descriptor, "Ljava/io/Serializable;") == 0)) {
-            return true;
+            return remember(true);
         }
         if (other->is_array) {
             // Any reference array (object array or multi-dim array) is a subtype of Object[]
             if (other->descriptor != nullptr && std::strcmp(other->descriptor, "[Ljava/lang/Object;") == 0) {
                 if (descriptor != nullptr && (descriptor[1] == 'L' || descriptor[1] == '[')) {
-                    return true;
+                    return remember(true);
                 }
             }
             if (component_type != nullptr && other->component_type != nullptr) {
                 if (component_type->is_primitive || other->component_type->is_primitive) {
-                    return component_type == other->component_type;
+                    return remember(component_type == other->component_type);
                 }
-                return component_type->IsSubClassOf(other->component_type);
+                return remember(component_type->IsSubClassOf(other->component_type));
             }
             if (descriptor != nullptr && other->descriptor != nullptr) {
-                return std::strcmp(descriptor, other->descriptor) == 0;
+                return remember(std::strcmp(descriptor, other->descriptor) == 0);
             }
-            return false;
+            return remember(false);
         }
-        return false;
+        return remember(false);
     }
 
     for (const DexClass* k = this; k != nullptr; k = k->superclass) {
-        if (k == other) return true;
+        if (k == other) return remember(true);
         // Concrete class ancestry cannot pass through an interface.
         if (!other->IsInterface() && !other->is_stub) continue;
         for (const DexClass* iface : k->interfaces) {
-            if (iface != nullptr && iface->IsSubClassOf(other)) return true;
+            if (iface != nullptr && iface->IsSubClassOf(other)) return remember(true);
         }
     }
-    return false;
+    return remember(false);
 }
 
 std::string DexClass::PrettyName() const {

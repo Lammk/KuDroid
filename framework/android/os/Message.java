@@ -33,6 +33,8 @@ public final class Message {
     Message next; // package-private so MessageQueue can access it
     boolean inUse = false;
     private boolean asynchronous;
+    private boolean recycled;
+    Bundle data;
 
     public Message() {}
 
@@ -46,6 +48,7 @@ public final class Message {
                 sPool = m.next;
                 m.next = null;
                 m.inUse = false;
+                m.recycled = false;
                 sPoolSize--;
                 return m;
             }
@@ -116,6 +119,10 @@ public final class Message {
             m.arg1 = orig.arg1;
             m.arg2 = orig.arg2;
             m.obj = orig.obj;
+            m.replyTo = orig.replyTo;
+            if (orig.data != null) {
+                m.data = new Bundle(orig.data);
+            }
             m.target = orig.target;
             m.callback = orig.callback;
             m.asynchronous = orig.asynchronous;
@@ -161,6 +168,21 @@ public final class Message {
         return when;
     }
 
+    public Bundle getData() {
+        if (data == null) {
+            data = new Bundle();
+        }
+        return data;
+    }
+
+    public Bundle peekData() {
+        return data;
+    }
+
+    public void setData(Bundle data) {
+        this.data = data;
+    }
+
     public boolean isAsynchronous() {
         return asynchronous;
     }
@@ -173,16 +195,20 @@ public final class Message {
      * return this message to the pool.
      */
     public void recycle() {
-        this.what = 0;
-        this.arg1 = 0;
-        this.arg2 = 0;
-        this.obj = null;
-        this.target = null;
-        this.callback = null;
-        this.when = 0;
-        this.inUse = false;
-        this.asynchronous = false;
         synchronized (sPoolSync) {
+            if (recycled) return;
+            recycled = true;
+            this.what = 0;
+            this.arg1 = 0;
+            this.arg2 = 0;
+            this.obj = null;
+            this.replyTo = null;
+            this.data = null;
+            this.target = null;
+            this.callback = null;
+            this.when = 0;
+            this.inUse = false;
+            this.asynchronous = false;
             if (sPoolSize < MAX_POOL_SIZE) {
                 this.next = sPool;
                 sPool = this;

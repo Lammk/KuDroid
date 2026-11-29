@@ -333,6 +333,9 @@ extern "C" VkResult bionic_vkCreateAndroidSurfaceKHR(VkInstance instance,
     return -1;
 }
 
+extern "C" void bionic_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                                           const void* pAllocator);
+
 // Intercept vkGetInstanceProcAddr: translate Android surface calls, forward everything else to the Vulkan backend.
 
 extern "C" PFN_vkVoidFunction bionic_vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
@@ -342,6 +345,9 @@ extern "C" PFN_vkVoidFunction bionic_vkGetInstanceProcAddr(VkInstance instance, 
     }
     if (strcmp(pName, "vkCreateAndroidSurfaceKHR") == 0) {
         return (PFN_vkVoidFunction)&bionic_vkCreateAndroidSurfaceKHR;
+    }
+    if (strcmp(pName, "vkDestroySurfaceKHR") == 0) {
+        return (PFN_vkVoidFunction)&bionic_vkDestroySurfaceKHR;
     }
     if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) {
         return (PFN_vkVoidFunction)&bionic_vkEnumerateInstanceExtensionProperties;
@@ -601,6 +607,32 @@ extern "C" void kudroid_gpu_note_run_end(void) {
 #if defined(__APPLE__)
     for (void* host : vkHosts) drop_render_layer_for_host(host, &g_vulkanLayers);
 #endif
+    es31_reset_state();
+    surface_texture::reset();
+}
+
+extern "C" void bionic_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                                           const void* pAllocator) {
+    if (surface != nullptr) {
+        std::lock_guard<std::mutex> lock(g_surfaceLayersMtx);
+        for (auto& e : g_surfaceLayers) {
+            if (e.surface == surface) {
+                if (s_vulkanLayer == e.layer) s_vulkanLayer = nullptr;
+                e.surface = nullptr;
+                e.layer = nullptr;
+            }
+        }
+    }
+    typedef void (*PFN_vkDestroySurfaceKHR)(VkInstance, VkSurfaceKHR, const void*);
+    auto real = get_real_vkGetInstanceProcAddr();
+    PFN_vkDestroySurfaceKHR fn = nullptr;
+    if (real) fn = reinterpret_cast<PFN_vkDestroySurfaceKHR>(real(instance, "vkDestroySurfaceKHR"));
+    if (!fn) {
+        if (void* mvk = get_mvk_handle()) {
+            fn = reinterpret_cast<PFN_vkDestroySurfaceKHR>(::dlsym(mvk, "vkDestroySurfaceKHR"));
+        }
+    }
+    if (fn) fn(instance, surface, pAllocator);
 }
 
 extern "C" PFN_vkVoidFunction bionic_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
@@ -614,13 +646,8 @@ extern "C" PFN_vkVoidFunction bionic_vkGetDeviceProcAddr(VkDevice device, const 
         typedef PFN_vkVoidFunction (*PFN_vkGDPA)(VkDevice, const char*);
         auto gdpa = (PFN_vkGDPA)::dlsym(mvk, "vkGetDeviceProcAddr");
         if (gdpa) {
-            PFN_vkVoidFunction f = gdpa(device, pName);
-            if (f) return f;
+            return gdpa(device, pName);
         }
-    }
-    auto real = get_real_vkGetInstanceProcAddr();
-    if (real) {
-        return real(nullptr, pName);
     }
     return nullptr;
 }
@@ -633,6 +660,7 @@ typedef VkResult (*PFN_vkEnumerateInstanceExtensionProperties)(const char*, uint
 extern "C" VkResult bionic_vkEnumerateInstanceExtensionProperties(const char* pLayerName,
                                                                   uint32_t* pPropertyCount,
                                                                   VkExtensionProperties* pProperties) {
+    if (!pPropertyCount) return -1;
     void* mvk = get_mvk_handle();
     PFN_vkEnumerateInstanceExtensionProperties real = nullptr;
     if (mvk) {
@@ -640,52 +668,40 @@ extern "C" VkResult bionic_vkEnumerateInstanceExtensionProperties(const char* pL
     }
     if (!real) return -1;
 
-    // First call: get the real count.
     uint32_t realCount = 0;
     VkResult r = real(pLayerName, &realCount, nullptr);
     if (r != VK_SUCCESS) return r;
 
-    // We add VK_KHR_android_surface (and keep VK_EXT_metal_surface masked out).
-    const uint32_t added = 1;
-    uint32_t total = realCount + added;
+    std::vector<VkExtensionProperties> filtered;
+    filtered.reserve(static_cast<size_t>(realCount) + 1);
+    if (realCount > 0) {
+        std::vector<VkExtensionProperties> tmp(realCount);
+        r = real(pLayerName, &realCount, tmp.data());
+        if (r != VK_SUCCESS && r != 5 /* VK_INCOMPLETE */) return r;
+        for (uint32_t i = 0; i < realCount; ++i) {
+            tmp[i].extensionName[255] = '\0';
+            if (strcmp(tmp[i].extensionName, "VK_EXT_metal_surface") == 0) continue;
+            filtered.push_back(tmp[i]);
+        }
+    }
+    VkExtensionProperties androidExt{};
+    strncpy(androidExt.extensionName, "VK_KHR_android_surface", sizeof(androidExt.extensionName) - 1);
+    androidExt.specVersion = 1;
+    filtered.push_back(androidExt);
 
+    const uint32_t total = static_cast<uint32_t>(filtered.size());
     if (!pProperties) {
         *pPropertyCount = total;
         return VK_SUCCESS;
     }
 
-    // Clamp theo capacity.
     const uint32_t capacity = *pPropertyCount;
-
-    // Copy real properties, skipping VK_EXT_metal_surface.
-    uint32_t out = 0;
-    if (realCount > 0) {
-        VkExtensionProperties* tmp = (VkExtensionProperties*)malloc(sizeof(VkExtensionProperties) * realCount);
-        if (!tmp) return -1;
-        real(pLayerName, &realCount, tmp);
-
-        for (uint32_t i = 0; i < realCount && out < capacity; ++i) {
-            if (strcmp(tmp[i].extensionName, "VK_EXT_metal_surface") == 0) {
-                continue; // mask it
-            }
-            memcpy(&pProperties[out], &tmp[i], sizeof(VkExtensionProperties));
-            pProperties[out].extensionName[255] = '\0';
-            out++;
-        }
-        free(tmp);
+    const uint32_t copyCount = std::min(capacity, total);
+    for (uint32_t i = 0; i < copyCount; ++i) {
+        pProperties[i] = filtered[i];
     }
-
-    // Inject VK_KHR_android_surface (only if space is available).
-    if (out < capacity) {
-        memset(&pProperties[out], 0, sizeof(VkExtensionProperties));
-        strncpy(pProperties[out].extensionName, "VK_KHR_android_surface", sizeof(pProperties[out].extensionName) - 1);
-        pProperties[out].extensionName[sizeof(pProperties[out].extensionName) - 1] = '\0';
-        pProperties[out].specVersion = 1;
-        out++;
-    }
-
-    *pPropertyCount = out;
-    return VK_SUCCESS;
+    *pPropertyCount = copyCount;
+    return copyCount < total ? 5 /* VK_INCOMPLETE */ : VK_SUCCESS;
 }
 
 } // namespace
@@ -703,6 +719,9 @@ void* get_vk_func(const char* name) {
     }
     if (strcmp(name, "vkCreateAndroidSurfaceKHR") == 0) {
         return (void*)&bionic_vkCreateAndroidSurfaceKHR;
+    }
+    if (strcmp(name, "vkDestroySurfaceKHR") == 0) {
+        return (void*)&bionic_vkDestroySurfaceKHR;
     }
     if (strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0) {
         return (void*)&bionic_vkEnumerateInstanceExtensionProperties;

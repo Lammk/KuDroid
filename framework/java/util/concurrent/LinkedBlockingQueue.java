@@ -124,14 +124,23 @@ public class LinkedBlockingQueue<E> implements BlockingQueue<E> {
     }
 
     public synchronized int drainTo(java.util.Collection<? super E> c) {
+        return drainTo(c, Integer.MAX_VALUE);
+    }
+
+    public synchronized int drainTo(java.util.Collection<? super E> c, int maxElements) {
         if (c == null) throw new NullPointerException();
         if (c == this) throw new IllegalArgumentException();
-        int n = items.size();
+        if (maxElements <= 0) return 0;
+        int n = Math.min(maxElements, items.size());
         for (int i = 0; i < n; i++) {
             c.add(items.get(i));
         }
-        items.clear();
-        notifyAll();
+        if (n == items.size()) {
+            items.clear();
+        } else {
+            for (int i = 0; i < n; i++) items.remove(0);
+        }
+        if (n > 0) notifyAll();
         return n;
     }
 

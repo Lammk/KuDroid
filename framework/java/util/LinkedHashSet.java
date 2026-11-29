@@ -10,6 +10,10 @@ public class LinkedHashSet<E> extends HashSet<E> {
         super(initialCapacity);
     }
 
+    public LinkedHashSet(int initialCapacity, float loadFactor) {
+        super(initialCapacity);
+    }
+
     public LinkedHashSet(Collection<? extends E> c) {
         super(c);
     }

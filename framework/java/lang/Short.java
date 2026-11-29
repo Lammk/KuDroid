@@ -50,6 +50,10 @@ public final class Short extends Number implements Comparable<Short> {
         return value;
     }
 
+    public static int hashCode(short value) {
+        return value;
+    }
+
     public boolean equals(Object other) {
         return (other instanceof Short) && ((Short) other).value == value;
     }

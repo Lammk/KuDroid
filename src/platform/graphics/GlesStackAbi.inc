@@ -156,20 +156,22 @@ extern "C" void bionic_glRenderbufferStorageMultisample(unsigned int target, int
 extern "C" unsigned int bionic_glGetUniformBlockIndex(unsigned int program, const char* uniformBlockName) {
     typedef unsigned int (*PFN)(unsigned int, const char*);
     auto f = (PFN)GL_FUNC_CACHED("glGetUniformBlockIndex");
-    if (f) return f(program, uniformBlockName);
+    if (f) return es31_uniform_block_index(program, f(program, uniformBlockName));
     return 0xFFFFFFFF;
 }
 extern "C" void bionic_glUniformBlockBinding(unsigned int program, unsigned int uniformBlockIndex, unsigned int uniformBlockBinding) {
     typedef void (*PFN)(unsigned int, unsigned int, unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glUniformBlockBinding");
-    if (f) f(program, uniformBlockIndex, uniformBlockBinding);
+    if (f) f(program, es31_translate_ubo_index(program, uniformBlockIndex), uniformBlockBinding);
 }
 extern "C" void bionic_glBindBufferBase(unsigned int target, unsigned int index, unsigned int buffer) {
+    if (es31_ssbo_bind_buffer_base(target, index, buffer)) return;
     typedef void (*PFN)(unsigned int, unsigned int, unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glBindBufferBase");
     if (f) f(target, index, buffer);
 }
 extern "C" void bionic_glBindBufferRange(unsigned int target, unsigned int index, unsigned int buffer, long offset, long size) {
+    if (es31_ssbo_bind_buffer_range(target, index, buffer, offset, size)) return;
     typedef void (*PFN)(unsigned int, unsigned int, unsigned int, long, long);
     auto f = (PFN)GL_FUNC_CACHED("glBindBufferRange");
     if (f) f(target, index, buffer, offset, size);

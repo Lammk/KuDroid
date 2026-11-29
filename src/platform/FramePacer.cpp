@@ -300,6 +300,24 @@ std::atomic<int64_t> g_requested_period_ns{0};
 // thread is itself waiting on the guest — which is the normal state during startup.
 // Until the answer arrives the period is 60 Hz, which is right for most devices and
 // wrong only in being conservative.
+void notify_refresh_rate_changed(int64_t period) {
+    ActiveDispatch active;
+    if (!active) return;
+    std::vector<RefreshCallbackEntry> listeners;
+    for (int i = 0; i <= kMaxInstances; ++i) {
+        Choreographer* c = (i == kMaxInstances) ? &state().shared : &state().instances[i];
+        std::lock_guard<std::mutex> lock(c->mtx);
+        for (const auto& cb : c->refresh_callbacks) {
+            listeners.push_back(cb);
+        }
+    }
+    for (const auto& cb : listeners) {
+        if (cb.fn != nullptr) {
+            reinterpret_cast<void (*)(int64_t, void*)>(cb.fn)(period, cb.data);
+        }
+    }
+}
+
 void start_vsync_query() {
     bool expected = false;
     if (!g_vsync_query_started.compare_exchange_strong(expected, true,
@@ -318,9 +336,12 @@ void start_vsync_query() {
         const long fps = msgInt(screen, sel_registerName("maximumFramesPerSecond"));
         if (fps <= 0) return;
         const int64_t period = 1000000000ll / fps;
-        g_vsync_period_ns.store(period, std::memory_order_relaxed);
+        const int64_t prev = g_vsync_period_ns.exchange(period, std::memory_order_acq_rel);
         paceLog("display refresh rate = %ld Hz (vsync period %lld ns)", fps,
                 static_cast<long long>(period));
+        if ((prev > 0 ? prev : kDefaultVsyncPeriodNs) != period) {
+            notify_refresh_rate_changed(period);
+        }
     });
 }
 #else
@@ -459,13 +480,12 @@ int dispatch_instance(Choreographer* c) {
     drain_pipe(c);
 
     const uint64_t now = mono_ns();
-    FrameCallbackEntry due[16];
-    int count = 0;
+    std::vector<FrameCallbackEntry> due;
     {
         std::lock_guard<std::mutex> lock(c->mtx);
-        for (size_t i = 0; i < c->frame_callbacks.size() && count < 16;) {
+        for (size_t i = 0; i < c->frame_callbacks.size();) {
             if (c->frame_callbacks[i].due_ns <= now) {
-                due[count++] = c->frame_callbacks[i];
+                due.push_back(c->frame_callbacks[i]);
                 c->frame_callbacks.erase(c->frame_callbacks.begin() + static_cast<long>(i));
                 continue;
             }
@@ -473,9 +493,10 @@ int dispatch_instance(Choreographer* c) {
         }
         c->pending.store(static_cast<unsigned>(c->frame_callbacks.size()),
                          std::memory_order_release);
-        if (count > 0) c->last_due_ns = due[0].due_ns;
+        if (!due.empty()) c->last_due_ns = due[0].due_ns;
     }
 
+    const int count = static_cast<int>(due.size());
     for (int i = 0; i < count; ++i) {
         if (due[i].fn == nullptr) continue;
         // Published for the duration of the call so getFrameTimeNanos() can answer
@@ -651,12 +672,12 @@ void wake_pacer() {
     state().cv.notify_all();
 }
 
-void post_frame_callback(Choreographer* c, void* callback, void* data, uint64_t delay_ns) {
-    if (c == nullptr || callback == nullptr) return;
+bool post_frame_callback(Choreographer* c, void* callback, void* data, uint64_t delay_ns) {
+    if (c == nullptr || callback == nullptr) return false;
     start_vsync_query();
     {
         std::lock_guard<std::mutex> state_lock(state().mtx);
-        if (state().stop) return;
+        if (state().stop) return false;
         std::lock_guard<std::mutex> lock(c->mtx);
         ensure_pipe_locked(c);
         register_pipe_locked(c);
@@ -703,6 +724,7 @@ void post_frame_callback(Choreographer* c, void* callback, void* data, uint64_t 
         state().cv.notify_all();
     }
     pacer_telemetry(false);
+    return true;
 }
 
 }  // namespace
@@ -749,8 +771,12 @@ void frame_pacer_release_native_thread() {
 }
 
 void frame_pacer_post(void* instance, void* callback, void* data, uint64_t delay_ns) {
+    frame_pacer_post_checked(instance, callback, data, delay_ns);
+}
+
+bool frame_pacer_post_checked(void* instance, void* callback, void* data, uint64_t delay_ns) {
     auto* c = instance != nullptr ? static_cast<Choreographer*>(instance) : acquire_instance();
-    post_frame_callback(c, callback, data, delay_ns);
+    return post_frame_callback(c, callback, data, delay_ns);
 }
 
 void frame_pacer_add_refresh_callback(void* instance, void* callback, void* data) {

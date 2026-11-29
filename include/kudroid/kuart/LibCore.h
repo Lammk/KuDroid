@@ -72,6 +72,9 @@ bool LibCoreUnboxValue(Interpreter* interp, const char* descriptor, DexObject* o
 using LoadLibraryCallback = int (*)(const char* libname);
 void LibCoreSetLoadLibraryCallback(LoadLibraryCallback cb);
 
+// Clear thread-local java.lang.Thread binding when a native thread detaches.
+void LibCoreClearCurrentThread();
+
 }  // namespace
 }  // namespace
 

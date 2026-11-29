@@ -7,45 +7,24 @@ import android.content.Context;
 
 
 
-public class WindowManager {
+public interface WindowManager extends ViewManager {
     /** layout parameter flag: cannot focus. */
-    public static final int FLAG_NOT_FOCUSABLE = 0x00000008;
+    int FLAG_NOT_FOCUSABLE = 0x00000008;
     /** layout parameter flag: untouchable. */
-    public static final int FLAG_NOT_TOUCHABLE = 0x00000010;
+    int FLAG_NOT_TOUCHABLE = 0x00000010;
     /** layout parameter flag: keep screen on. */
-    public static final int FLAG_KEEP_SCREEN_ON = 0x00000080;
+    int FLAG_KEEP_SCREEN_ON = 0x00000080;
     /** layout parameter flag: fullscreen. */
-    public static final int FLAG_FULLSCREEN = 0x00000400;
+    int FLAG_FULLSCREEN = 0x00000400;
 
-    public WindowManager() {
-    }
+    Display getDefaultDisplay();
 
-    public Display getDefaultDisplay() {
-        return new Display();
-    }
-
-    public void addView(View view, ViewGroup.LayoutParams params) {
-    }
-
-    public void addView(View view, WindowManager.LayoutParams params) {
-    }
-
-    public void updateViewLayout(View view, ViewGroup.LayoutParams params) {
-    }
-
-    public void updateViewLayout(View view, WindowManager.LayoutParams params) {
-    }
-
-    public void removeView(View view) {
-    }
-
-    public void removeViewImmediate(View view) {
-    }
+    void removeViewImmediate(View view);
 
     /**
      * layout parameters for a window.
      */
-    public static class LayoutParams extends ViewGroup.LayoutParams {
+    class LayoutParams extends ViewGroup.LayoutParams {
         public static final int FLAG_DIM_BEHIND = 0x00000002;
         public static final int FLAG_NOT_FOCUSABLE = 0x00000008;
         public static final int FLAG_NOT_TOUCHABLE = 0x00000010;
@@ -109,6 +88,9 @@ public class WindowManager {
         public android.os.IBinder token;
         public int rotationAnimation;
         public int preferredDisplayModeId;
+        public float preferredRefreshRate;
+        public float preferredMinDisplayRefreshRate;
+        public float preferredMaxDisplayRefreshRate;
         public CharSequence accessibilityTitle;
 
         public LayoutParams() {

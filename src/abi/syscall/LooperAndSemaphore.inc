@@ -285,14 +285,15 @@ extern "C" int bionic___FD_ISSET_chk(int fd, const fd_set* set, size_t set_size)
 }
 
 extern "C" int bionic___open_2(const char* path, int flags) {
-    if (flags & O_CREAT) {
+    // Guest flags use Linux O_CREAT (0x40), not host Darwin O_CREAT (0x200).
+    if (flags & 0x40) {
         return bionic_openat(AT_FDCWD, path, flags, 0666);
     }
     return bionic_openat(AT_FDCWD, path, flags, 0);
 }
 
 extern "C" int bionic___openat_2(int dirfd, const char* path, int flags) {
-    if (flags & O_CREAT) {
+    if (flags & 0x40) {
         return bionic_openat(dirfd, path, flags, 0666);
     }
     return bionic_openat(dirfd, path, flags, 0);
@@ -467,9 +468,14 @@ extern "C" int bionic_sem_init(sem_t* sem, int pshared, unsigned int value) {
         if (it != g_semaphores.end()) old = it->second;
         g_semaphores[sem] = s;  // re-init at the same address replaces the old state
     }
-    // Migrate parkers: waiters on the replaced object re-resolve the address on
-    // wake instead of hanging on orphaned state.
-    if (old) old->cv.notify_all();
+    // Mark the replaced object destroyed before notifying so waiters wake and migrate.
+    if (old) {
+        {
+            std::lock_guard<std::mutex> lock(old->mtx);
+            old->destroyed = true;
+        }
+        old->cv.notify_all();
+    }
     return 0;
 }
 
@@ -554,19 +560,16 @@ extern "C" int bionic_sem_wait(sem_t* sem) {
     // waiter is harmless there. Re-resolve instead of failing with EINVAL,
     // which aborts guests that treat it as fatal.
     for (;;) {
-        bool known = false;
-        {
-            std::lock_guard<std::mutex> lock(g_semaphoresMtx);
-            known = g_semaphores.find(sem) != g_semaphores.end();
-        }
-        if (!known) return bionic_sem_wait_uninitialised(sem);
         auto s = guest_sem_find(sem, /*create=*/false);
+        if (!s) return bionic_sem_wait_uninitialised(sem);
         bool hasToken = false;
         {
             std::unique_lock<std::mutex> lock(s->mtx);
-            const BlockingWaitScope tracked(WaitKind::kSemaphore, sem,
-                                            guest_return_address(6));
-            s->cv.wait(lock, [&s] { return s->value > 0 || s->destroyed; });
+            if (s->value == 0 && !s->destroyed) {
+                const BlockingWaitScope tracked(WaitKind::kSemaphore, sem,
+                                                guest_return_address(6));
+                s->cv.wait(lock, [&s] { return s->value > 0 || s->destroyed; });
+            }
             if (s->value > 0) {
                 --s->value;
                 hasToken = true;
@@ -664,21 +667,16 @@ extern "C" int bionic_sem_timedwait(sem_t* sem, const struct timespec* abs_timeo
         {
             std::unique_lock<std::mutex> lock(s->mtx);
             auto ready = [&s] { return s->value > 0 || s->destroyed; };
-            if (remSec < 0) {
-                // Already expired. POSIX still requires the semaphore be taken if it is
-                // available, so check before reporting a timeout.
-                if (!ready()) {
+            if (!ready()) {
+                if (remSec < 0) {
                     errno = guest_errno(ETIMEDOUT);
                     return -1;
                 }
-            } else {
                 if (remSec > 86400) remSec = 86400;  // cap so the duration cannot overflow
                 const auto duration =
                     std::chrono::seconds(remSec) + std::chrono::nanoseconds(remNs);
                 const BlockingWaitScope tracked(WaitKind::kSemaphoreTimed, sem,
                                                 guest_return_address(6));
-                // Same reasoning as the timed futex: a wait inside its own deadline is doing
-                // what it asked for, and reporting it as stalled buries the real one.
                 blocking_wait_note_budget(static_cast<uint64_t>(remSec) * 1000ull +
                                           static_cast<uint64_t>(remNs) / 1000000ull);
                 if (!s->cv.wait_for(lock, duration, ready)) {

@@ -104,6 +104,30 @@ public final class Integer extends Number implements Comparable<Integer> {
         return a < b ? -1 : (a == b ? 0 : 1);
     }
 
+    public static int compareUnsigned(int x, int y) {
+        return compare(x + MIN_VALUE, y + MIN_VALUE);
+    }
+
+    public static long toUnsignedLong(int x) {
+        return x & 0xffffffffL;
+    }
+
+    public static int divideUnsigned(int dividend, int divisor) {
+        return (int) (toUnsignedLong(dividend) / toUnsignedLong(divisor));
+    }
+
+    public static int remainderUnsigned(int dividend, int divisor) {
+        return (int) (toUnsignedLong(dividend) % toUnsignedLong(divisor));
+    }
+
+    public static String toUnsignedString(int i, int radix) {
+        return Long.toUnsignedString(toUnsignedLong(i), radix);
+    }
+
+    public static String toUnsignedString(int i) {
+        return Long.toString(toUnsignedLong(i));
+    }
+
     public static int parseInt(String s) {
         return parseInt(s, 10);
     }

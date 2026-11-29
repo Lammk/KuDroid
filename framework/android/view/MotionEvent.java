@@ -97,6 +97,11 @@ public final class MotionEvent extends InputEvent {
     private float[] mRawXs;
     private float[] mRawYs;
     private long mEventTime;
+    private int mSource = InputDevice.SOURCE_TOUCHSCREEN;
+    private int mMetaState;
+    private int mButtonState;
+    private int mFlags;
+    private int mEdgeFlags;
     private final int mPointerCount;
     // Per-pointer state, one entry per index in the event's pointer array.
     //
@@ -165,7 +170,54 @@ public final class MotionEvent extends InputEvent {
     }
 
     public static MotionEvent obtain(long downTime, long eventTime, int action, float x, float y, int metaState) {
-        return new MotionEvent(downTime, eventTime, action, x, y, 1);
+        MotionEvent ev = new MotionEvent(downTime, eventTime, action, x, y, 1);
+        ev.mMetaState = metaState;
+        return ev;
+    }
+
+    /** Builds an event from explicit pointer properties and coordinates. */
+    public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            PointerProperties[] pointerProperties, PointerCoords[] pointerCoords, int metaState,
+            int buttonState, float xPrecision, float yPrecision, int deviceId, int edgeFlags,
+            int source, int flags) {
+        if (pointerCount < 1 || pointerProperties == null || pointerCoords == null
+                || pointerProperties.length < pointerCount || pointerCoords.length < pointerCount) {
+            throw new IllegalArgumentException("pointerCount must be at least 1 with matching arrays");
+        }
+        MotionEvent ev = new MotionEvent(downTime, eventTime, action, pointerCoords[0].x,
+                pointerCoords[0].y, pointerCount);
+        for (int i = 0; i < pointerCount; i++) {
+            ev.mPointerIds[i] = pointerProperties[i].id;
+            ev.mPointerXs[i] = pointerCoords[i].x;
+            ev.mPointerYs[i] = pointerCoords[i].y;
+        }
+        ev.mMetaState = metaState;
+        ev.mButtonState = buttonState;
+        ev.mEdgeFlags = edgeFlags;
+        ev.mSource = source;
+        ev.mFlags = flags;
+        return ev;
+    }
+
+    public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            int[] pointerIds, PointerCoords[] pointerCoords, int metaState, float xPrecision,
+            float yPrecision, int deviceId, int edgeFlags, int source, int flags) {
+        if (pointerIds == null || pointerIds.length < pointerCount) {
+            throw new IllegalArgumentException("pointerIds must hold pointerCount entries");
+        }
+        PointerProperties[] properties = new PointerProperties[Math.max(0, pointerCount)];
+        for (int i = 0; i < properties.length; i++) {
+            properties[i] = new PointerProperties();
+            properties[i].id = pointerIds[i];
+            properties[i].toolType = TOOL_TYPE_FINGER;
+        }
+        return obtain(downTime, eventTime, action, pointerCount, properties, pointerCoords, metaState,
+                0, xPrecision, yPrecision, deviceId, edgeFlags, source, flags);
+    }
+
+    /** Copies an event without its historical samples; events here carry none. */
+    public static MotionEvent obtainNoHistory(MotionEvent other) {
+        return obtain(other);
     }
 
     public static MotionEvent obtain(long downTime, long eventTime, int action, float x, float y,
@@ -204,6 +256,11 @@ public final class MotionEvent extends InputEvent {
         }
         ev.mOffsetX = other.mOffsetX;
         ev.mOffsetY = other.mOffsetY;
+        ev.mSource = other.mSource;
+        ev.mMetaState = other.mMetaState;
+        ev.mButtonState = other.mButtonState;
+        ev.mFlags = other.mFlags;
+        ev.mEdgeFlags = other.mEdgeFlags;
         ev.mRawXs = other.mRawXs == null ? null : other.mRawXs.clone();
         ev.mRawYs = other.mRawYs == null ? null : other.mRawYs.clone();
         return ev;
@@ -418,20 +475,24 @@ public final class MotionEvent extends InputEvent {
     }
 
     public int getSource() {
-        return InputDevice.SOURCE_TOUCHSCREEN;
+        return mSource;
+    }
+
+    public void setSource(int source) {
+        mSource = source;
     }
 
     public int getFlags() {
-        return 0;
+        return mFlags;
     }
 
     public int getMetaState() {
-        return 0;
+        return mMetaState;
     }
 
-    /** No physical buttons on a touchscreen, so no button is pressed or changing. */
+    /** Touch input reports no buttons unless an app-built event carries some. */
     public int getButtonState() {
-        return 0;
+        return mButtonState;
     }
 
     public int getActionButton() {
@@ -445,7 +506,132 @@ public final class MotionEvent extends InputEvent {
 
     /** Edge detection is a hardware feature with no iOS counterpart. */
     public int getEdgeFlags() {
-        return 0;
+        return mEdgeFlags;
+    }
+
+    public void setEdgeFlags(int flags) {
+        mEdgeFlags = flags;
+    }
+
+    public void getPointerCoords(int pointerIndex, PointerCoords outPointerCoords) {
+        outPointerCoords.clear();
+        outPointerCoords.x = getX(pointerIndex);
+        outPointerCoords.y = getY(pointerIndex);
+        outPointerCoords.pressure = getPressure(pointerIndex);
+        outPointerCoords.size = getSize(pointerIndex);
+    }
+
+    public void getPointerProperties(int pointerIndex, PointerProperties outPointerProperties) {
+        outPointerProperties.id = getPointerId(pointerIndex);
+        outPointerProperties.toolType = getToolType(pointerIndex);
+    }
+
+    /** Pointer coordinates of one pointer, as used to build or read events. */
+    public static final class PointerCoords {
+        public float x;
+        public float y;
+        public float pressure;
+        public float size;
+        public float touchMajor;
+        public float touchMinor;
+        public float toolMajor;
+        public float toolMinor;
+        public float orientation;
+        public float relativeX;
+        public float relativeY;
+
+        public PointerCoords() {}
+
+        public PointerCoords(PointerCoords other) {
+            copyFrom(other);
+        }
+
+        public void clear() {
+            x = y = pressure = size = touchMajor = touchMinor = toolMajor = toolMinor = orientation = 0f;
+            relativeX = relativeY = 0f;
+        }
+
+        public void copyFrom(PointerCoords other) {
+            x = other.x;
+            y = other.y;
+            pressure = other.pressure;
+            size = other.size;
+            touchMajor = other.touchMajor;
+            touchMinor = other.touchMinor;
+            toolMajor = other.toolMajor;
+            toolMinor = other.toolMinor;
+            orientation = other.orientation;
+            relativeX = other.relativeX;
+            relativeY = other.relativeY;
+        }
+
+        public float getAxisValue(int axis) {
+            switch (axis) {
+                case AXIS_X: return x;
+                case AXIS_Y: return y;
+                case AXIS_PRESSURE: return pressure;
+                case AXIS_SIZE: return size;
+                case AXIS_TOUCH_MAJOR: return touchMajor;
+                case AXIS_TOUCH_MINOR: return touchMinor;
+                case AXIS_TOOL_MAJOR: return toolMajor;
+                case AXIS_TOOL_MINOR: return toolMinor;
+                case AXIS_ORIENTATION: return orientation;
+                case AXIS_RELATIVE_X: return relativeX;
+                case AXIS_RELATIVE_Y: return relativeY;
+                default: return 0f;
+            }
+        }
+
+        public void setAxisValue(int axis, float value) {
+            switch (axis) {
+                case AXIS_X: x = value; break;
+                case AXIS_Y: y = value; break;
+                case AXIS_PRESSURE: pressure = value; break;
+                case AXIS_SIZE: size = value; break;
+                case AXIS_TOUCH_MAJOR: touchMajor = value; break;
+                case AXIS_TOUCH_MINOR: touchMinor = value; break;
+                case AXIS_TOOL_MAJOR: toolMajor = value; break;
+                case AXIS_TOOL_MINOR: toolMinor = value; break;
+                case AXIS_ORIENTATION: orientation = value; break;
+                case AXIS_RELATIVE_X: relativeX = value; break;
+                case AXIS_RELATIVE_Y: relativeY = value; break;
+                default: break;
+            }
+        }
+    }
+
+    /** Identity and tool type of one pointer. */
+    public static final class PointerProperties {
+        public int id = -1;
+        public int toolType = TOOL_TYPE_UNKNOWN;
+
+        public PointerProperties() {}
+
+        public PointerProperties(PointerProperties other) {
+            copyFrom(other);
+        }
+
+        public void clear() {
+            id = -1;
+            toolType = TOOL_TYPE_UNKNOWN;
+        }
+
+        public void copyFrom(PointerProperties other) {
+            id = other.id;
+            toolType = other.toolType;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof PointerProperties)) return false;
+            PointerProperties p = (PointerProperties) other;
+            return id == p.id && toolType == p.toolType;
+        }
+
+        @Override
+        public int hashCode() {
+            return id | (toolType << 8);
+        }
     }
 
     /**

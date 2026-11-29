@@ -1,8 +1,10 @@
 #include "kudroid/platform/AppMemoryBudget.h"
 #include "kudroid/platform/VectorRasterizer.h"
 #include "kudroid/platform/PixelColorFilter.h"
+#include "kudroid/platform/ShaderEval.h"
 #include <fstream>
 #include "kudroid/kuart/LibCore.h"
+#include "kudroid/kuart/GcThreads.h"
 #include "kudroid/platform/FileObserverHost.h"
 
 #include <algorithm>
@@ -37,6 +39,17 @@
 #include <ImageIO/ImageIO.h>
 #include <memory>
 #include <pthread.h>
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
+namespace {
+struct ScopedLibCoreAutoreleasePool {
+    void* pool = objc_autoreleasePoolPush();
+    ScopedLibCoreAutoreleasePool() = default;
+    ~ScopedLibCoreAutoreleasePool() { objc_autoreleasePoolPop(pool); }
+    ScopedLibCoreAutoreleasePool(const ScopedLibCoreAutoreleasePool&) = delete;
+    ScopedLibCoreAutoreleasePool& operator=(const ScopedLibCoreAutoreleasePool&) = delete;
+};
+}  // namespace
 #endif
 
 #include "kudroid/kudroid_bridge.h"
@@ -66,6 +79,8 @@
 #include "kudroid/platform/GuestClock.h"
 #include "kudroid/platform/JavaCanvasRenderer.h"
 #include "kudroid/platform/GraphicsShim.h"
+#include "base/leb128.h"
+#include "dex/dex_file-inl.h"
 #include "kudroid/KuArtRuntime.h"
 #include "kudroid/platform/SharedPackages.h"
 
@@ -85,11 +100,16 @@ namespace kuart {
 
 #include "libcore/StringsAndObjects.inc"
 #include "libcore/Reflection.inc"
+#include "libcore/Annotations.inc"
 #include "libcore/JavaLang.inc"
 #include "libcore/FileAndSql.inc"
 #include "libcore/AndroidGraphics.inc"
 #include "libcore/AndroidServices.inc"
 #include "libcore/MemoryAndResources.inc"
+
+void LibCoreClearCurrentThread() {
+    ClearCurrentThreadTls();
+}
 
 size_t LibCoreDiscardFrameCallbacks(Interpreter* interp) {
     if (interp == nullptr) return 0;
@@ -100,19 +120,18 @@ size_t LibCoreDiscardFrameCallbacks(Interpreter* interp) {
         JavaFrameCallback* ctx = g_java_frame_contexts[i];
         if (ctx->interp != interp) continue;
         g_java_frame_contexts.erase(g_java_frame_contexts.begin() + static_cast<long>(i));
-        if (interp->jni_env() != nullptr) {
-            interp->jni_env()->DeleteGlobalRef(reinterpret_cast<jobject>(ctx->callback));
-            interp->jni_env()->DeleteGlobalRef(reinterpret_cast<jobject>(ctx->choreographer));
-        }
+        // Dequeue first so the pacer cannot dispatch a freed context.
+        kudroid::frame_pacer_remove(reinterpret_cast<void*>(&JavaFrameCallbackTrampoline), ctx);
+        FrameCallbackReleaseRefs(ctx);
         delete ctx;
         ++removed;
     }
     return removed;
 }
 
-bool LibCoreInvoke(Interpreter* interp, const DexMethod* method, const DexValue* args,
-                   size_t num_args, DexValue* result) {
-    if (method == nullptr || method->declaring_class == nullptr) return false;
+namespace {
+bool LibCoreInvokeUncached(Interpreter* interp, const DexMethod* method, const DexValue* args,
+                           size_t num_args, DexValue* result) {
     const char* desc = method->declaring_class->descriptor;
     const char* name = method->name;
 
@@ -245,6 +264,7 @@ bool LibCoreInvoke(Interpreter* interp, const DexMethod* method, const DexValue*
     if (std::strcmp(desc, "Landroid/graphics/drawable/VectorDrawable;") == 0)
         return Invoke_VectorDrawable(interp, name, args, num_args, result);
     if (std::strcmp(desc, "Landroid/graphics/Canvas;") == 0) return Invoke_android_graphics_Canvas(interp, name, args, num_args, result);
+    if (std::strcmp(desc, "Landroid/graphics/Paint;") == 0) return Invoke_android_graphics_Paint(interp, name, args, num_args, result);
     if (std::strcmp(desc, "Landroid/graphics/BitmapFactory;") == 0) return Invoke_android_graphics_BitmapFactory(interp, name, args, num_args, result);
     if (std::strcmp(desc, "Landroid/app/Activity;") == 0) return Invoke_android_app_Activity(interp, name, args, num_args, result);
     if (std::strcmp(desc, "Landroid/app/ActivityThread;") == 0) {
@@ -383,6 +403,85 @@ bool LibCoreInvoke(Interpreter* interp, const DexMethod* method, const DexValue*
     return false;
 }
 
+using LibCoreFastFn = bool (*)(Interpreter*, const DexMethod*, const DexValue*, size_t, DexValue*);
+
+LibCoreFastFn ResolveLibCoreFastFn(const char* desc) {
+    if (desc == nullptr) return nullptr;
+    if (std::strcmp(desc, "Ljava/lang/String;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_String(i, m, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/Object;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_Object(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/System;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_System(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/Class;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_Class(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/Math;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_Math(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/Float;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_Float(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Ljava/lang/Double;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_java_lang_Double(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Landroid/content/res/Resources;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_android_content_res_Resources(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Landroid/graphics/Canvas;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_android_graphics_Canvas(i, m->name, a, n, r);
+        };
+    }
+    if (std::strcmp(desc, "Landroid/graphics/Paint;") == 0) {
+        return +[](Interpreter* i, const DexMethod* m, const DexValue* a, size_t n, DexValue* r) {
+            return Invoke_android_graphics_Paint(i, m->name, a, n, r);
+        };
+    }
+    return &LibCoreInvokeUncached;
+}
+
+}  // namespace
+
+bool LibCoreInvoke(Interpreter* interp, const DexMethod* method, const DexValue* args,
+                   size_t num_args, DexValue* result) {
+    if (method == nullptr || method->declaring_class == nullptr) return false;
+    if (method->libcore_state < 0) return false;
+    // LibCore natives may keep raw object pointers in C++ locals; the collector waits.
+    LibCoreScope gc_scope;
+    if (method->libcore_state > 0 && method->libcore_fn != nullptr) {
+        auto fn = reinterpret_cast<LibCoreFastFn>(method->libcore_fn);
+        return fn(interp, method, args, num_args, result);
+    }
+    LibCoreFastFn fn = ResolveLibCoreFastFn(method->declaring_class->descriptor);
+    if (fn != nullptr && fn(interp, method, args, num_args, result)) {
+        method->libcore_fn = reinterpret_cast<void*>(fn);
+        method->libcore_state = 1;
+        return true;
+    }
+    method->libcore_state = -1;
+    return false;
+}
+
 bool LibCoreHasMethod(const DexMethod* method) {
     if (method == nullptr || method->declaring_class == nullptr) return false;
     const char* desc = method->declaring_class->descriptor;
@@ -426,8 +525,10 @@ bool LibCoreHasMethod(const DexMethod* method) {
             std::strcmp(desc, "Landroid/util/Log;") == 0 ||
             std::strcmp(desc, "Landroid/webkit/WebView;") == 0 ||
             std::strcmp(desc, "Landroid/graphics/Canvas;") == 0 ||
+            std::strcmp(desc, "Landroid/graphics/Paint;") == 0 ||
             std::strcmp(desc, "Landroid/graphics/drawable/VectorDrawable;") == 0 ||
             std::strcmp(desc, "Landroid/app/Activity;") == 0 ||
+            std::strcmp(desc, "Landroid/app/ActivityThread;") == 0 ||
             std::strcmp(desc, "Landroid/app/ActivityManager;") == 0 ||
             std::strcmp(desc, "Landroid/os/Debug;") == 0 ||
             std::strcmp(desc, "Landroid/os/Vibrator;") == 0 ||

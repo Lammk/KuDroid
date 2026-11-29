@@ -4,6 +4,7 @@
 #include "kudroid/ElfSyscalls.h"
 #include "kudroid/abi/Sendfile.h"
 #include "kudroid/abi/TimerDeadline.h"
+#include "kudroid/abi/MappingRecovery.h"
 #include "kudroid/abi/SocketAbi.h"
 #include "kudroid/abi/EntropyPoll.h"
 #include "kudroid/abi/GuestVarargs.h"
@@ -21,6 +22,8 @@
 #include "kudroid/platform/GuestClock.h"
 #include "kudroid/platform/InputShim.h"
 #include "kudroid/platform/AudioShim.h"
+#include "kudroid/platform/OpenSlShim.h"
+#include "kudroid/platform/AssetShim.h"
 #include "kudroid/platform/MediaShim.h"
 #include "kudroid/platform/CpuInfo.h"
 #include "kudroid/platform/MemoryInfo.h"
@@ -67,6 +70,7 @@
 #include <resolv.h>
 #endif
 #include <condition_variable>
+#include <limits>
 #include <limits.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>

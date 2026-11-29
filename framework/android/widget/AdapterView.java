@@ -44,6 +44,18 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
     public abstract void setSelection(int position);
     public int getSelectedItemPosition() { return INVALID_POSITION; }
     public long getSelectedItemId() { return INVALID_ROW_ID; }
+    public Object getSelectedItem() {
+        T adapter = getAdapter();
+        int selection = getSelectedItemPosition();
+        if (adapter != null && adapter.getCount() > 0 && selection >= 0) {
+            return adapter.getItem(selection);
+        }
+        return null;
+    }
+    public Object getItemAtPosition(int position) {
+        T adapter = getAdapter();
+        return (adapter == null || position < 0) ? null : adapter.getItem(position);
+    }
     public int getCount() {
         T adapter = getAdapter();
         return adapter != null ? adapter.getCount() : 0;

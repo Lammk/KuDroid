@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <dirent.h>
 #include <mutex>
@@ -39,6 +41,10 @@ public:
     void setPackageName(const std::string& packageName);
     // Copy of the package last given to setPackageName(); empty before that.
     [[nodiscard]] std::string packageName() const;
+    // Monotonic counter bumped on package or documents-root changes for lock-free caches.
+    [[nodiscard]] uint64_t packageGeneration() const {
+        return packageGeneration_.load(std::memory_order_acquire);
+    }
 
 private:
     VFSPathRemapper();
@@ -54,6 +60,7 @@ private:
     std::string androidRoot_;
     std::string canonicalRoot_;
     std::string packageName_;
+    std::atomic<uint64_t> packageGeneration_{1};
 
     mutable std::mutex initMutex_;
     bool initialized_ = false;
@@ -100,6 +107,7 @@ int vfs_mkdir(const char* path, mode_t mode);
 int vfs_rmdir(const char* path);
 DIR* vfs_opendir(const char* path);
 struct dirent* vfs_readdir(DIR* directory);
+int vfs_readdir_r(DIR* directory, void* entry, void** result);
 int vfs_closedir(DIR* directory);
 ssize_t vfs_readlink(const char* path, char* buffer, size_t size);
 char* vfs_realpath(const char* path, char* resolved);

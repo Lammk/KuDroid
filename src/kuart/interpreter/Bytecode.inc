@@ -1,15 +1,27 @@
 DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccessor& accessor) {
     DexValue return_value;
     const DexMethod* method = frame->method();
+    auto& tls = Tls();
 
     const uint16_t* insns = accessor.Insns();
     uint32_t dex_pc = frame->dex_pc();
     const uint32_t insns_size = accessor.InsnsSizeInCodeUnits();
+    const uint32_t yield_quantum = IsVmLockUiThread() ? 16384u : 1024u;
+    uint32_t yield_budget = yield_quantum;
 
     while (dex_pc < insns_size) {
-        if (instruction_limit_ != UINT64_MAX && ++instructions_executed_ > instruction_limit_) {
+        if (instruction_limit_ != UINT64_MAX && ++tls.instructions_executed > instruction_limit_) {
             ThrowException("Ljava/lang/InternalError;", "instruction number limit exceeded");
             return return_value;
+        }
+        if (--yield_budget == 0) {
+            yield_budget = yield_quantum;
+            if (VmLockShouldYield()) VmLockYield();
+            // Instruction boundary: every live value of this method is in its frame.
+            if (GcCollector::Pending()) {
+                frame->set_dex_pc(dex_pc);
+                GcCollector::CollectAtSafepoint();
+            }
         }
 
         // Record dex_pc before running so handlers know the throwing instruction.
@@ -134,15 +146,23 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 dex_pc += inst->VRegA_30t();
                 continue;
 
-            case Instruction::IF_EQ: case Instruction::IF_NE:
+            case Instruction::IF_EQ:
+            case Instruction::IF_NE: {
+                const uint64_t a = frame->Get(inst->VRegA_22t()).raw;
+                const uint64_t b = frame->Get(inst->VRegB_22t()).raw;
+                const bool taken = (inst->Opcode() == Instruction::IF_EQ) ? (a == b) : (a != b);
+                if (taken) {
+                    dex_pc += inst->VRegC_22t();
+                    continue;
+                }
+                break;
+            }
             case Instruction::IF_LT: case Instruction::IF_GE:
             case Instruction::IF_GT: case Instruction::IF_LE: {
                 const int32_t a = frame->GetInt(inst->VRegA_22t());
                 const int32_t b = frame->GetInt(inst->VRegB_22t());
                 bool taken = false;
                 switch (inst->Opcode()) {
-                    case Instruction::IF_EQ: taken = a == b; break;
-                    case Instruction::IF_NE: taken = a != b; break;
                     case Instruction::IF_LT: taken = a < b; break;
                     case Instruction::IF_GE: taken = a >= b; break;
                     case Instruction::IF_GT: taken = a > b; break;
@@ -155,14 +175,21 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 break;
             }
 
-            case Instruction::IF_EQZ: case Instruction::IF_NEZ:
+            case Instruction::IF_EQZ:
+            case Instruction::IF_NEZ: {
+                const uint64_t a = frame->Get(inst->VRegA_21t()).raw;
+                const bool taken = (inst->Opcode() == Instruction::IF_EQZ) ? (a == 0) : (a != 0);
+                if (taken) {
+                    dex_pc += inst->VRegB_21t();
+                    continue;
+                }
+                break;
+            }
             case Instruction::IF_LTZ: case Instruction::IF_GEZ:
             case Instruction::IF_GTZ: case Instruction::IF_LEZ: {
                 const int32_t a = frame->GetInt(inst->VRegA_21t());
                 bool taken = false;
                 switch (inst->Opcode()) {
-                    case Instruction::IF_EQZ: taken = a == 0; break;
-                    case Instruction::IF_NEZ: taken = a != 0; break;
                     case Instruction::IF_LTZ: taken = a < 0; break;
                     case Instruction::IF_GEZ: taken = a >= 0; break;
                     case Instruction::IF_GTZ: taken = a > 0; break;
@@ -701,21 +728,32 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 break;
 
             // Constant string and constant class.
-            case Instruction::CONST_STRING: {
-                const uint32_t sidx = inst->VRegB_21c();
+            case Instruction::CONST_STRING:
+            case Instruction::CONST_STRING_JUMBO: {
+                const bool jumbo = inst->Opcode() == Instruction::CONST_STRING_JUMBO;
+                const uint32_t sidx = jumbo ? inst->VRegB_31c() : inst->VRegB_21c();
+                const uint32_t dst = jumbo ? inst->VRegA_31c() : inst->VRegA_21c();
                 if (sidx >= method->dex_file->NumStringIds()) {
                     ThrowException("Ljava/lang/InternalError;", "const-string index out of range");
                     return return_value;
                 }
-                const char* s = method->dex_file->StringDataByIdx(
-                    art::dex::StringIndex(sidx));
-                frame->SetRef(inst->VRegA_21c(), linker_->InternString(s));
-                break;
-            }
-            case Instruction::CONST_STRING_JUMBO: {
-                const char* s = method->dex_file->StringDataByIdx(
-                    art::dex::StringIndex(inst->VRegB_31c()));
-                frame->SetRef(inst->VRegA_31c(), linker_->InternString(s));
+                tls.SyncGeneration();
+                const size_t slot = ((reinterpret_cast<uintptr_t>(method->dex_file) >> 4) ^
+                                     (sidx * 31u)) % kFastStringSlots;
+                FastStringSlot& cached = tls.fast_string[slot];
+                DexString* str = nullptr;
+                if (cached.linker == linker_ && cached.dex == method->dex_file &&
+                    cached.index == sidx) {
+                    str = cached.str;
+                } else {
+                    const char* s =
+                        method->dex_file->StringDataByIdx(art::dex::StringIndex(sidx));
+                    str = linker_->InternString(s);
+                    if (str != nullptr) {
+                        cached = FastStringSlot{linker_, method->dex_file, sidx, str};
+                    }
+                }
+                frame->SetRef(dst, str);
                 break;
             }
             case Instruction::CONST_CLASS: {
@@ -728,8 +766,9 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 break;
             }
 
-            // Create objects and arrays.
+            // Allocation safepoints run before creating any native temporaries.
             case Instruction::NEW_INSTANCE: {
+                GcCollector::CollectAtSafepoint();
                 DexClass* klass = ResolveClass(method, inst->VRegB_21c());
                 if (klass == nullptr) {
                     ThrowException("Ljava/lang/ClassNotFoundException;", "new-instance");
@@ -741,7 +780,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     return return_value;
                 }
                 EnsureInitialized(klass);
-                if (HasPendingException()) return return_value;
+                if (tls.pending_exception != nullptr) return return_value;
                 DexObject* obj = linker_->AllocObject(klass);
                 if (obj == nullptr) {
                     ThrowException("Ljava/lang/OutOfMemoryError;", klass->PrettyName());
@@ -751,6 +790,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 break;
             }
             case Instruction::NEW_ARRAY: {
+                GcCollector::CollectAtSafepoint();
                 const int32_t length = frame->GetInt(inst->VRegB_22c());
                 if (length < 0) {
                     ThrowException("Ljava/lang/NegativeArraySizeException;",
@@ -771,12 +811,9 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 break;
             }
             case Instruction::FILLED_NEW_ARRAY:
-                if (!FilledNewArray(frame, inst, /*is_range=*/false)) {
-                    return return_value;
-                }
-                break;
             case Instruction::FILLED_NEW_ARRAY_RANGE:
-                if (!FilledNewArray(frame, inst, /*is_range=*/true)) {
+                GcCollector::CollectAtSafepoint();
+                if (!FilledNewArray(frame, inst, inst->Opcode() == Instruction::FILLED_NEW_ARRAY_RANGE)) {
                     return return_value;
                 }
                 break;
@@ -827,6 +864,37 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     ThrowException("Ljava/lang/NullPointerException;", "iget on null");
                     return return_value;
                 }
+                {
+                    // A site already validated for this exact receiver class reads directly.
+                    const uint32_t cached = FastInstanceFieldLookup(tls, inst, linker_, method, obj->clazz);
+                    if (cached != UINT32_MAX) {
+                        const uint32_t vreg = inst->VRegA_22c();
+                        switch (inst->Opcode()) {
+                            case Instruction::IGET_BOOLEAN:
+                                frame->SetInt(vreg, obj->GetField<uint8_t>(cached) != 0 ? 1 : 0);
+                                break;
+                            case Instruction::IGET_BYTE:
+                                frame->SetInt(vreg, obj->GetField<int8_t>(cached));
+                                break;
+                            case Instruction::IGET_CHAR:
+                                frame->SetInt(vreg, obj->GetField<uint16_t>(cached));
+                                break;
+                            case Instruction::IGET_SHORT:
+                                frame->SetInt(vreg, obj->GetField<int16_t>(cached));
+                                break;
+                            case Instruction::IGET_WIDE:
+                                frame->SetLong(vreg, obj->GetField<int64_t>(cached));
+                                break;
+                            case Instruction::IGET_OBJECT:
+                                frame->SetRef(vreg, obj->GetField<DexObject*>(cached));
+                                break;
+                            default:
+                                frame->SetInt(vreg, obj->GetField<int32_t>(cached));
+                                break;
+                        }
+                        break;
+                    }
+                }
                 DexField* field = ResolveField(method, inst->VRegC_22c(), /*is_static=*/false);
                 uint32_t igetWidth = 4;
                 switch (inst->Opcode()) {
@@ -854,10 +922,13 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     }
                     return return_value;
                 }
+                FastInstanceFieldStore(tls, inst, linker_, method, obj->clazz, field->offset_or_slot);
                 const uint32_t off = field->offset_or_slot;
                 const uint32_t vreg = inst->VRegA_22c();
                 switch (inst->Opcode()) {
                     case Instruction::IGET_BOOLEAN:
+                        frame->SetInt(vreg, obj->GetField<uint8_t>(off) != 0 ? 1 : 0);
+                        break;
                     case Instruction::IGET_BYTE:
                         frame->SetInt(vreg, obj->GetField<int8_t>(off));
                         break;
@@ -892,6 +963,37 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     ThrowException("Ljava/lang/NullPointerException;", "iput on null");
                     return return_value;
                 }
+                {
+                    // A site already validated for this exact receiver class writes directly.
+                    const uint32_t cached = FastInstanceFieldLookup(tls, inst, linker_, method, obj->clazz);
+                    if (cached != UINT32_MAX) {
+                        const uint32_t vreg = inst->VRegA_22c();
+                        switch (inst->Opcode()) {
+                            case Instruction::IPUT_BOOLEAN:
+                                obj->SetField<uint8_t>(cached, (frame->GetInt(vreg) & 1) != 0 ? 1 : 0);
+                                break;
+                            case Instruction::IPUT_BYTE:
+                                obj->SetField<int8_t>(cached, static_cast<int8_t>(frame->GetInt(vreg)));
+                                break;
+                            case Instruction::IPUT_CHAR:
+                                obj->SetField<uint16_t>(cached, static_cast<uint16_t>(frame->GetInt(vreg)));
+                                break;
+                            case Instruction::IPUT_SHORT:
+                                obj->SetField<int16_t>(cached, static_cast<int16_t>(frame->GetInt(vreg)));
+                                break;
+                            case Instruction::IPUT_WIDE:
+                                obj->SetField<int64_t>(cached, frame->GetLong(vreg));
+                                break;
+                            case Instruction::IPUT_OBJECT:
+                                obj->SetField<DexObject*>(cached, frame->GetRef(vreg));
+                                break;
+                            default:
+                                obj->SetField<int32_t>(cached, frame->GetInt(vreg));
+                                break;
+                        }
+                        break;
+                    }
+                }
                 DexField* field = ResolveField(method, inst->VRegC_22c(), /*is_static=*/false);
                 uint32_t iputWidth = 4;
                 switch (inst->Opcode()) {
@@ -919,10 +1021,13 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     }
                     return return_value;
                 }
+                FastInstanceFieldStore(tls, inst, linker_, method, obj->clazz, field->offset_or_slot);
                 const uint32_t off = field->offset_or_slot;
                 const uint32_t vreg = inst->VRegA_22c();
                 switch (inst->Opcode()) {
                     case Instruction::IPUT_BOOLEAN:
+                        obj->SetField<uint8_t>(off, (frame->GetInt(vreg) & 1) != 0 ? 1 : 0);
+                        break;
                     case Instruction::IPUT_BYTE:
                         obj->SetField<int8_t>(off, static_cast<int8_t>(frame->GetInt(vreg)));
                         break;
@@ -960,7 +1065,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     return return_value;
                 }
                 EnsureInitialized(field->declaring_class);
-                if (HasPendingException()) return return_value;
+                if (tls.pending_exception != nullptr) return return_value;
                 auto& values = field->declaring_class->static_values;
                 const uint32_t slot = field->offset_or_slot;
                 if (slot >= values.size()) {
@@ -986,7 +1091,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     return return_value;
                 }
                 EnsureInitialized(field->declaring_class);
-                if (HasPendingException()) return return_value;
+                if (tls.pending_exception != nullptr) return return_value;
                 auto& values = field->declaring_class->static_values;
                 const uint32_t slot = field->offset_or_slot;
                 if (slot >= values.size()) {
@@ -1021,6 +1126,8 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 const uint32_t vreg = inst->VRegA_23x();
                 switch (inst->Opcode()) {
                     case Instruction::AGET_BOOLEAN:
+                        frame->SetInt(vreg, arr->Get<uint8_t>(index) != 0 ? 1 : 0);
+                        break;
                     case Instruction::AGET_BYTE:
                         frame->SetInt(vreg, arr->Get<int8_t>(index));
                         break;
@@ -1065,6 +1172,8 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                 const uint32_t vreg = inst->VRegA_23x();
                 switch (inst->Opcode()) {
                     case Instruction::APUT_BOOLEAN:
+                        arr->Set<uint8_t>(index, (frame->GetInt(vreg) & 1) != 0 ? 1 : 0);
+                        break;
                     case Instruction::APUT_BYTE:
                         arr->Set<int8_t>(index, static_cast<int8_t>(frame->GetInt(vreg)));
                         break;
@@ -1077,9 +1186,21 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     case Instruction::APUT_WIDE:
                         arr->Set<int64_t>(index, frame->GetLong(vreg));
                         break;
-                    case Instruction::APUT_OBJECT:
-                        arr->Set<DexObject*>(index, frame->GetRef(vreg));
+                    case Instruction::APUT_OBJECT: {
+                        DexObject* val = frame->GetRef(vreg);
+                        if (val != nullptr && arr->clazz != nullptr &&
+                            arr->clazz->component_type != nullptr &&
+                            val->clazz != nullptr &&
+                            val->clazz != arr->clazz->component_type &&
+                            !val->clazz->IsSubClassOf(arr->clazz->component_type)) {
+                            ThrowException("Ljava/lang/ArrayStoreException;",
+                                           val->clazz->PrettyName() + " cannot be stored in " +
+                                               arr->clazz->PrettyName());
+                            return return_value;
+                        }
+                        arr->Set<DexObject*>(index, val);
                         break;
+                    }
                     default:
                         arr->Set<int32_t>(index, frame->GetInt(vreg));
                         break;
@@ -1201,10 +1322,10 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                                    "fill-array-data is longer than array");
                     return return_value;
                 }
-                // Payload bytes must also fit: count*width bytes from data.
+                // Payload bytes must also fit: 8-byte header + count*width bytes from data.
                 const uint64_t blob =
                     static_cast<uint64_t>(ad->element_count) * ad->element_width;
-                if (static_cast<uint64_t>(pbase) + 8 + blob >
+                if (static_cast<uint64_t>(pbase) * 2 + 8 + blob >
                     static_cast<uint64_t>(insns_size) * 2) {
                     ThrowException("Ljava/lang/InternalError;", "fill-array-data overruns code");
                     return return_value;
@@ -1221,19 +1342,20 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     ThrowException("Ljava/lang/NullPointerException;", "throw null");
                     return return_value;
                 }
-                // Interpreter slot only, by design: a Java `throw` is caught
-                // by FindCatchHandler in this same interpreter. Mirroring it
-                // into the JNI env made a normal throw visible to a native
-                // ExceptionCheck on the call stack above and hung boot. The
-                // reverse gap (native throw invisible to bytecode) is covered
-                // by DexJniEnv::SetPendingException, which already forwards.
-                pending_exception_ = ex;
-                last_error_ = std::string("throw ") +
-                              (ex->clazz != nullptr ? ex->clazz->PrettyName() : "?");
-                // Guest `throw` skips ThrowException(), so the trace has to be
-                // captured here too or an app-thrown exception would arrive with no
-                // location at all.
-                pending_exception_trace_ = BuildStackTrace();
+                tls.pending_exception = ex;
+                tls.last_error = std::string("throw ") +
+                                 (ex->clazz != nullptr ? ex->clazz->PrettyName() : "?");
+                tls.pending_exception_trace.clear();
+                bool has_bt = false;
+                if (ex->clazz != nullptr) {
+                    if (DexField* f_bt =
+                            ex->clazz->FindInstanceField("backtrace", "Ljava/lang/Object;")) {
+                        has_bt = ex->GetField<DexObject*>(f_bt->offset_or_slot) != nullptr;
+                    }
+                }
+                if (!has_bt) {
+                    tls.pending_exception_trace = BuildStackTrace();
+                }
                 return return_value;
             }
 
@@ -1267,7 +1389,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                                std::string("opcode not yet implemented: ") + inst->Name());
                 return return_value;
         }
-        if (HasPendingException()) return return_value;
+        if (tls.pending_exception != nullptr) return return_value;
         dex_pc = next_pc;
     }
 

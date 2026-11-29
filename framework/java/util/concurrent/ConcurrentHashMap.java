@@ -55,4 +55,81 @@ public class ConcurrentHashMap<K, V> extends java.util.HashMap<K, V> {
     public synchronized void clear() {
         super.clear();
     }
+
+    public synchronized V getOrDefault(Object key, V defaultValue) {
+        return super.getOrDefault(key, defaultValue);
+    }
+
+    public synchronized boolean remove(Object key, Object value) {
+        return super.remove(key, value);
+    }
+
+    public synchronized boolean replace(K key, V oldValue, V newValue) {
+        return super.replace(key, oldValue, newValue);
+    }
+
+    public synchronized V replace(K key, V value) {
+        return super.replace(key, value);
+    }
+
+    public synchronized V computeIfAbsent(K key,
+            java.util.function.Function<? super K, ? extends V> mappingFunction) {
+        return super.computeIfAbsent(key, mappingFunction);
+    }
+
+    public synchronized V computeIfPresent(K key,
+            java.util.function.BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+        return super.computeIfPresent(key, remappingFunction);
+    }
+
+    public synchronized V compute(K key,
+            java.util.function.BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+        return super.compute(key, remappingFunction);
+    }
+
+    public synchronized V merge(K key, V value,
+            java.util.function.BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+        return super.merge(key, value, remappingFunction);
+    }
+
+    public synchronized void forEach(
+            java.util.function.BiConsumer<? super K, ? super V> action) {
+        super.forEach(action);
+    }
+
+    public static <K> KeySetView<K, Boolean> newKeySet() {
+        return new KeySetView<K, Boolean>(new ConcurrentHashMap<K, Boolean>(), Boolean.TRUE);
+    }
+
+    public static <K> KeySetView<K, Boolean> newKeySet(int initialCapacity) {
+        return new KeySetView<K, Boolean>(
+                new ConcurrentHashMap<K, Boolean>(initialCapacity), Boolean.TRUE);
+    }
+
+    public static class KeySetView<K, V> extends java.util.AbstractSet<K>
+            implements java.util.Set<K>, java.io.Serializable {
+        private final ConcurrentHashMap<K, V> map;
+        private final V value;
+
+        KeySetView(ConcurrentHashMap<K, V> map, V value) {
+            this.map = map;
+            this.value = value;
+        }
+
+        public ConcurrentHashMap<K, V> getMap() { return map; }
+        public V getMappedValue() { return value; }
+        public int size() { return map.size(); }
+        public boolean contains(Object o) { return map.containsKey(o); }
+        public boolean remove(Object o) { return map.remove(o) != null; }
+        public void clear() { map.clear(); }
+
+        public boolean add(K e) {
+            if (value == null) throw new UnsupportedOperationException();
+            return map.putIfAbsent(e, value) == null;
+        }
+
+        public java.util.Iterator<K> iterator() {
+            return map.keySet().iterator();
+        }
+    }
 }

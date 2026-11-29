@@ -1,7 +1,8 @@
 namespace kudroid {
 namespace {
 
-constexpr uintptr_t kStackGuardCookie = 0x1337BEEFCAFECAFEULL;
+// Keep identical to kudroid::kStackGuardCookie (single shifted halfword for inline folding).
+constexpr uintptr_t kStackGuardCookie = 0x1337000000000000ULL;
 uintptr_t gStackCheckGuard = kStackGuardCookie;
 
 // Shared trace buffer across shim modules.

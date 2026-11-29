@@ -3,6 +3,7 @@
 #include "BridgeState.h"
 #include "BridgeShared.h"
 #include "GuestLibrary.h"
+#include "CrashHandling.h"
 #include "CrashInternal.h"
 #include "kudroid/KuArtRuntime.h"
 #include "kudroid/kuart/JniLibraryRegistry.h"
@@ -17,7 +18,9 @@
 #include "kudroid/APKExtractor.h"
 #include "kudroid/DeviceProfile.h"
 #include "kudroid/platform/AssetShim.h"
+#include "kudroid/platform/AudioShim.h"
 #include "kudroid/platform/InputShim.h"
+#include "kudroid/platform/MediaShim.h"
 #include "kudroid/platform/ThermalShim.h"
 #include "kudroid/platform/FramePacer.h"
 #include "kudroid/platform/SystemFonts.h"
@@ -524,9 +527,10 @@ extern "C" const char* kudroid_run_apk(const char* appName) {
     kudroid_log_vm_startup_probe();
     kudroid_probe_virtual_memory("guest-start");
 
-    // Fresh frame-liveness clock: the watchdog's frame-silence trigger must
-    // measure THIS run's presents, not the previous session's last swap.
+    // Fresh run-scoped state so an early exit from a previous session cannot bleed over.
     kudroid_frame_presented_reset();
+    kudroid_input_reset();
+    crashResetWorkerBudgets();
 
     s_guestRuntimeUsed.store(true);
     kudroid::native_run_begin();
@@ -1260,10 +1264,14 @@ extern "C" const char* kudroid_run_apk(const char* appName) {
                         // runs teardown traps the guest on the torn surface.
                         kudroid_unbind_metal_layer();
                         kudroid_gpu_note_run_end();
+                        kudroid_input_reset();
+                        kudroid_audio_reset();
                         kudroid_audio_capture_release_all();
                         kudroid_camera_reset();
                         kudroid_media_player_reset();
+                        kudroid_media_frames_reset();
                         kudroid_sensor_reset();
+                        crashResetWorkerBudgets();
                         kudroid::blocking_wait_reset_for_test();
                     }
                 }

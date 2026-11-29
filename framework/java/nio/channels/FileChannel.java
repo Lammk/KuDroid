@@ -1,9 +1,43 @@
 package java.nio.channels;
 
 import java.nio.ByteBuffer;
+import java.nio.channels.spi.AbstractInterruptibleChannel;
 import java.io.IOException;
 
-public abstract class FileChannel implements ByteChannel, SeekableByteChannel, InterruptibleChannel {
+public abstract class FileChannel extends AbstractInterruptibleChannel
+        implements ByteChannel, SeekableByteChannel {
+    public static class MapMode {
+        public static final MapMode READ_ONLY = new MapMode("READ_ONLY");
+        public static final MapMode READ_WRITE = new MapMode("READ_WRITE");
+        public static final MapMode PRIVATE = new MapMode("PRIVATE");
+        private final String name;
+        private MapMode(String name) { this.name = name; }
+        @Override public String toString() { return name; }
+    }
+
+    public java.nio.MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
+        if (mode == null) throw new NullPointerException("mode");
+        if (position < 0 || size < 0 || size > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid map range");
+        }
+        if (!isOpen()) throw new ClosedChannelException();
+        int len = (int) size;
+        byte[] data = new byte[len];
+        if (len > 0) {
+            long saved = position();
+            try {
+                position(position);
+                ByteBuffer buf = ByteBuffer.wrap(data);
+                while (buf.hasRemaining()) {
+                    if (read(buf) < 0) break;
+                }
+            } finally {
+                position(saved);
+            }
+        }
+        return java.nio.MappedByteBuffer.wrapMapped(data, mode == MapMode.READ_ONLY);
+    }
+
     protected FileChannel() {}
     public abstract int read(ByteBuffer dst) throws IOException;
     public abstract long read(ByteBuffer[] dsts, int offset, int length) throws IOException;
@@ -18,8 +52,16 @@ public abstract class FileChannel implements ByteChannel, SeekableByteChannel, I
     public abstract void force(boolean metaData) throws IOException;
     public abstract long transferTo(long position, long count, WritableByteChannel target) throws IOException;
     public abstract long transferFrom(ReadableByteChannel src, long position, long count) throws IOException;
-    public boolean isOpen() { return true; }
-    public void close() throws IOException { releaseLocks(); }
+    @Override
+    protected void implCloseChannel() throws IOException {
+        releaseLocks();
+    }
+
+    @Override
+    public void close() throws IOException {
+        releaseLocks();
+        super.close();
+    }
 
     // The runtime is one process, so locks are tracked per file within it: overlapping requests on the same file fail the way the JDK fails them.
 

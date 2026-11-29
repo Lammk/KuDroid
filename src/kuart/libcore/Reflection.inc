@@ -1,3 +1,35 @@
+// Wrap an exception thrown by a reflectively invoked method/constructor in InvocationTargetException.
+void WrapInvocationTargetException(Interpreter* interp) {
+    DexObject* cause = interp->pending_exception();
+    if (cause == nullptr) return;
+    GcHandleScope handles;
+    handles.Hold(cause);
+    interp->ClearPendingException();
+    DexClassLinker* linker = interp->linker();
+    DexClass* ite_cls = linker != nullptr
+                            ? linker->FindClass("Ljava/lang/reflect/InvocationTargetException;")
+                            : nullptr;
+    if (ite_cls == nullptr || ite_cls->is_stub || !interp->EnsureInitialized(ite_cls)) {
+        interp->SetPendingException(cause);
+        return;
+    }
+    DexObject* ite = handles.Hold(linker->AllocObject(ite_cls));
+    if (ite == nullptr) {
+        interp->SetPendingException(cause);
+        return;
+    }
+    DexMethod* init = ite_cls->FindDirectMethod("<init>", "(Ljava/lang/Throwable;)V");
+    if (init != nullptr) {
+        DexValue init_args[2] = {DexValue::Ref(ite), DexValue::Ref(cause)};
+        interp->Execute(init, init_args, 2);
+        if (interp->HasPendingException()) {
+            interp->SetPendingException(cause);
+            return;
+        }
+    }
+    interp->SetPendingException(ite);
+}
+
 // Turns the Object[] of a reflective call into the DexValue array the
 // interpreter expects, unboxing each primitive parameter.
 bool BuildInvokeArgs(Interpreter* interp, DexMethod* target, DexObject* receiver,
@@ -38,7 +70,9 @@ bool Invoke_java_lang_reflect_Method(Interpreter* interp, const char* name,
     DexClassLinker::LoaderScope loader_scope(linker, m->declaring_class->loader_id);
 
     if (std::strcmp(name, "getModifiers") == 0) {
-        *result = DexValue::Int(static_cast<int32_t>(m->access_flags));
+        uint32_t mods = m->access_flags & 0xFFFFu;
+        if ((m->access_flags & art::kAccDeclaredSynchronized) != 0) mods |= 0x0020u;
+        *result = DexValue::Int(static_cast<int32_t>(mods));
         return true;
     }
     // An interface method with a body. The three conditions are the platform's, and each
@@ -63,6 +97,10 @@ bool Invoke_java_lang_reflect_Method(Interpreter* interp, const char* name,
         *result = DexValue::Int((m->access_flags & art::kAccVarargs) != 0 ? 1 : 0);
         return true;
     }
+    if (std::strcmp(name, "getDeclaredAnnotations") == 0) {
+        result->l = GetMethodDeclaredAnnotations(interp, m);
+        return true;
+    }
     if (std::strcmp(name, "getReturnType") == 0) {
         DexClass* k = linker->FindClass(ReturnDescriptor(m));
         result->l = k != nullptr ? linker->GetClassObject(k) : nullptr;
@@ -76,20 +114,6 @@ bool Invoke_java_lang_reflect_Method(Interpreter* interp, const char* name,
         DexObject* receiver = num_args > 1 ? args[1].l : nullptr;
         auto* boxed = num_args > 2 ? reinterpret_cast<DexArray*>(args[2].l) : nullptr;
 
-        // Trace methods reached through reflection.
-
-
-
-        {
-            const char* owner = (m->declaring_class != nullptr &&
-                                 m->declaring_class->descriptor != nullptr)
-                                    ? m->declaring_class->descriptor
-                                    : "?";
-            std::fprintf(stderr, "[KuART][REFLECT] invoke %s.%s%s\n", owner,
-                         m->name != nullptr ? m->name : "?",
-                         m->signature != nullptr ? m->signature : "?");
-        }
-
         if (!m->IsStatic() && receiver == nullptr) {
             interp->ThrowException("Ljava/lang/NullPointerException;",
                                    std::string("invoke ") + m->name + " on null");
@@ -100,14 +124,16 @@ bool Invoke_java_lang_reflect_Method(Interpreter* interp, const char* name,
         // null-checking it - a Method.invoke reachable from JNI can be handed a
         // native-supplied receiver (see DexClassLinker::ClassOfObject).
         DexMethod* target = m;
-        if (!m->IsStatic() && m->vtable_index != DexMethod::kInvalidVTableIndex) {
+        if (!m->IsDirect()) {
             if (DexClass* receiver_class = interp->linker()->ClassOfObject(receiver)) {
                 if (DexMethod* found = receiver_class->FindVirtualMethod(m->name, m->signature)) {
                     target = found;
                 }
             }
         }
-        if (target->IsStatic()) interp->EnsureInitialized(target->declaring_class);
+        if (target->IsStatic() && !interp->EnsureInitialized(target->declaring_class)) {
+            return true;
+        }
 
         std::vector<DexValue> call_args;
         if (!BuildInvokeArgs(interp, target, receiver, boxed, &call_args)) return true;
@@ -122,6 +148,7 @@ bool Invoke_java_lang_reflect_Method(Interpreter* interp, const char* name,
                          owner, target->name != nullptr ? target->name : "?",
                          target->signature != nullptr ? target->signature : "?",
                          interp->last_error().c_str());
+            WrapInvocationTargetException(interp);
             return true;
         }
 
@@ -144,11 +171,23 @@ bool Invoke_java_lang_reflect_Constructor(Interpreter* interp, const char* name,
     DexClassLinker::LoaderScope loader_scope(linker, ctor->declaring_class->loader_id);
 
     if (std::strcmp(name, "getModifiers") == 0) {
-        *result = DexValue::Int(static_cast<int32_t>(ctor->access_flags));
+        *result = DexValue::Int(static_cast<int32_t>(ctor->access_flags & 0xFFFFu));
         return true;
     }
     if (std::strcmp(name, "getParameterTypes") == 0) {
         result->l = ClassArrayFromDescriptors(linker, SplitParams(ctor->signature));
+        return true;
+    }
+    if (std::strcmp(name, "isVarArgs") == 0) {
+        *result = DexValue::Int((ctor->access_flags & art::kAccVarargs) != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "isSynthetic") == 0) {
+        *result = DexValue::Int((ctor->access_flags & art::kAccSynthetic) != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "getDeclaredAnnotations") == 0) {
+        result->l = GetMethodDeclaredAnnotations(interp, ctor);
         return true;
     }
     if (std::strcmp(name, "newInstance") == 0) {
@@ -163,8 +202,9 @@ bool Invoke_java_lang_reflect_Constructor(Interpreter* interp, const char* name,
                                    klass != nullptr ? klass->PrettyName() : "null");
             return true;
         }
-        interp->EnsureInitialized(klass);
-        DexObject* obj = linker->AllocObject(klass);
+        if (!interp->EnsureInitialized(klass)) return true;
+        GcHandleScope handles;
+        DexObject* obj = handles.Hold(linker->AllocObject(klass));
         if (obj == nullptr) {
             interp->ThrowException("Ljava/lang/OutOfMemoryError;", "newInstance");
             return true;
@@ -190,7 +230,10 @@ bool Invoke_java_lang_reflect_Constructor(Interpreter* interp, const char* name,
             call_args.push_back(v);
         }
         interp->Execute(ctor, call_args.data(), call_args.size());
-        if (interp->HasPendingException()) return true;
+        if (interp->HasPendingException()) {
+            WrapInvocationTargetException(interp);
+            return true;
+        }
         result->l = obj;
         return true;
     }
@@ -217,6 +260,14 @@ bool Invoke_java_lang_reflect_Field(Interpreter* interp, const char* name,
         result->l = k != nullptr ? linker->GetClassObject(k) : nullptr;
         return true;
     }
+    if (std::strcmp(name, "isSynthetic") == 0) {
+        *result = DexValue::Int((f->access_flags & art::kAccSynthetic) != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "getDeclaredAnnotations") == 0) {
+        result->l = GetFieldDeclaredAnnotations(interp, f);
+        return true;
+    }
 
     const bool is_get = std::strcmp(name, "get") == 0;
     const bool is_set = std::strcmp(name, "set") == 0;
@@ -229,7 +280,7 @@ bool Invoke_java_lang_reflect_Field(Interpreter* interp, const char* name,
             interp->ThrowException("Ljava/lang/NoSuchFieldError;", f->name);
             return true;
         }
-        interp->EnsureInitialized(owner);
+        if (!interp->EnsureInitialized(owner)) return true;
         DexValue& slot = owner->static_values[f->offset_or_slot];
         if (is_get) {
             result->l = BoxValue(interp, f->type_descriptor, slot);
@@ -569,7 +620,9 @@ DexObject* NewMethodHandle(Interpreter* interp, DexMethod* m, DexObject* receive
         return nullptr;
     }
     interp->EnsureInitialized(klass);
-    DexObject* handle = linker->AllocObject(klass);
+    // The handle and the values built for it are held only here across nested Java.
+    GcHandleScope handles;
+    DexObject* handle = handles.Hold(linker->AllocObject(klass));
     if (handle == nullptr) {
         interp->ThrowException("Ljava/lang/OutOfMemoryError;", "MethodHandle");
         return nullptr;
@@ -597,8 +650,8 @@ DexObject* NewMethodHandle(Interpreter* interp, DexMethod* m, DexObject* receive
             "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;");
         if (from_desc != nullptr) {
             DexValue call_args[2];
-            call_args[0] = DexValue::Ref(
-                reinterpret_cast<DexObject*>(linker->NewString(m->signature)));
+            call_args[0] = DexValue::Ref(handles.Hold(
+                reinterpret_cast<DexObject*>(linker->NewString(m->signature))));
             call_args[1] = DexValue::Ref(nullptr);
             const DexValue type_obj = interp->Execute(from_desc, call_args, 2);
             if (interp->HasPendingException()) {
@@ -607,6 +660,7 @@ DexObject* NewMethodHandle(Interpreter* interp, DexMethod* m, DexObject* receive
                 // carry on, so type() reports null rather than the call failing.
                 interp->ClearPendingException();
             } else {
+                handles.Hold(type_obj.l);
                 DexMethod* set_type = klass->FindVirtualMethod(
                     "setType", "(Ljava/lang/invoke/MethodType;)V");
                 if (set_type != nullptr) {
@@ -766,7 +820,7 @@ bool Invoke_java_lang_invoke_MethodHandle(Interpreter* interp, const char* name,
 }
 
 bool Invoke_java_lang_invoke_MethodHandles(Interpreter* interp, const char* name,
-                                           const DexValue* args, size_t num_args,
+                                           const DexValue*, size_t,
                                            DexValue* result) {
     if (std::strcmp(name, "lookup") != 0) return false;
 
@@ -788,7 +842,9 @@ bool Invoke_java_lang_invoke_MethodHandles(Interpreter* interp, const char* name
         caller != nullptr ? reinterpret_cast<DexObject*>(linker->GetClassObject(caller))
                           : nullptr;
 
-    DexObject* lookup = linker->AllocObject(lookup_class);
+    // Held across the constructor call below.
+    GcHandleScope handles;
+    DexObject* lookup = handles.Hold(linker->AllocObject(lookup_class));
     if (lookup == nullptr) {
         interp->ThrowException("Ljava/lang/OutOfMemoryError;", "Lookup");
         return true;

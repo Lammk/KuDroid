@@ -49,13 +49,17 @@ extern "C" void* bionic___memset_chk(void* s, int c, size_t n, size_t s_len) {
 }
 
 extern "C" ssize_t bionic___read_chk(int fd, void* buf, size_t nbytes, size_t buflen) {
-    (void)buflen;
-    return ::read(fd, buf, nbytes);
+    if (fortifyHaveBound(buflen) && nbytes > buflen) {
+        nbytes = buflen;
+    }
+    return bionic_read(fd, buf, nbytes);
 }
 
 extern "C" ssize_t bionic___write_chk(int fd, const void* buf, size_t count, size_t buflen) {
-    (void)buflen;
-    return ::write(fd, buf, count);
+    if (fortifyHaveBound(buflen) && count > buflen) {
+        count = buflen;
+    }
+    return bionic_write(fd, buf, count);
 }
 
 extern "C" int bionic___snprintf_chk(char* s, size_t maxlen, int flag, size_t slen,
@@ -369,6 +373,16 @@ extern "C" void bionic___pthread_cleanup_pop(BionicCleanup* c, int execute) {
     if (!c) return;
     g_cleanupHead = c->prev;
     if (execute && c->routine) c->routine(c->arg);
+}
+
+// Run guest pthread cleanup handlers in LIFO order before exiting the thread.
+extern "C" void bionic_pthread_exit(void* retval) {
+    while (g_cleanupHead != nullptr) {
+        BionicCleanup* c = g_cleanupHead;
+        g_cleanupHead = c->prev;
+        if (c->routine) c->routine(c->arg);
+    }
+    ::pthread_exit(retval);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

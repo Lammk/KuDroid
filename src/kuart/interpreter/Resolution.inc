@@ -11,17 +11,14 @@ std::string DescriptorToDotted(const char* descriptor) {
     return s;
 }
 
-// Render one frame like Throwable; method comes from the slot, not the frame.
-std::string DescribeFrame(const Interpreter::StackSlot& slot) {
-    const DexMethod* method = slot.method;
+// Render one frame from raw (method, dex_pc).
+std::string DescribeMethodPc(const DexMethod* method, uint32_t dex_pc) {
     if (method == nullptr) return "    at <null method>";
 
     std::string cls = method->declaring_class != nullptr
                           ? method->declaring_class->PrettyName()
                           : DescriptorToDotted(nullptr);
     const char* name = method->name != nullptr ? method->name : "?";
-
-    const uint32_t dex_pc = slot.frame != nullptr ? slot.frame->dex_pc() : 0;
 
     std::string where;
     const char* source = nullptr;
@@ -48,138 +45,168 @@ std::string DescribeFrame(const Interpreter::StackSlot& slot) {
     return "    at " + cls + "." + name + "(" + where + ")";
 }
 
+// Render one frame like Throwable; method comes from the slot, not the frame.
+std::string DescribeFrame(const Interpreter::StackSlot& slot) {
+    const uint32_t dex_pc = slot.frame != nullptr ? slot.frame->dex_pc() : 0;
+    return DescribeMethodPc(slot.method, dex_pc);
+}
+
+std::string FormatBacktraceArray(const DexArray* backtrace) {
+    if (backtrace == nullptr || backtrace->length < 2) return {};
+    std::string out;
+    for (int32_t i = 0; i + 1 < backtrace->length; i += 2) {
+        const auto* method = reinterpret_cast<const DexMethod*>(
+            static_cast<intptr_t>(backtrace->Get<int64_t>(i)));
+        const auto dex_pc = static_cast<uint32_t>(backtrace->Get<int64_t>(i + 1));
+        out += DescribeMethodPc(method, dex_pc);
+        out += '\n';
+    }
+    return out;
+}
+
 }  // namespace
 
 Interpreter::ThreadState Interpreter::CaptureThreadState() {
-    return ThreadState{depth_, call_stack_.size(), VmLockDepth(),
-        DexClassLinker::ActiveLinker(), DexClassLinker::ActiveLoader()};
+    auto& tls = Tls();
+    return ThreadState{tls.depth, tls.call_stack.size(), VmLockDepth(),
+        DexClassLinker::ActiveLinker(), DexClassLinker::ActiveLoader(), LibCoreDepth(),
+        GcThreads::UnsafeReleaseDepth(), GcHandleCount(), SuspendedLibCoreDepth()};
 }
 
 void Interpreter::RestoreThreadState(const ThreadState& state) {
-    if (call_stack_.size() > state.frames) call_stack_.resize(state.frames);
-    if (depth_ > state.depth) depth_ = state.depth;
+    auto& tls = Tls();
+    if (tls.call_stack.size() > state.frames) tls.call_stack.resize(state.frames);
+    if (tls.depth > state.depth) tls.depth = state.depth;
     VmLockUnwindTo(state.vm_lock_depth);
     DexClassLinker::RestoreLoader(state.loader_linker, state.loader_id);
+    RestoreLibCoreDepth(state.libcore_depth);
+    GcThreads::RestoreUnsafeReleaseDepth(state.unsafe_releases);
+    RestoreGcHandleCount(state.handles);
+    RestoreSuspendedLibCoreDepth(state.suspended_libcore);
 }
 
 std::string Interpreter::BuildStackTrace() const {
+    const auto& call_stack = Tls().call_stack;
     std::string out;
     // Innermost frame first, matching the JVM.
-    for (size_t i = call_stack_.size(); i-- > 0;) {
-        out += DescribeFrame(call_stack_[i]);
+    for (size_t i = call_stack.size(); i-- > 0;) {
+        out += DescribeFrame(call_stack[i]);
         out += '\n';
     }
     return out;
 }
 
 std::string Interpreter::DescribePendingException() const {
-    if (pending_exception_ == nullptr) return {};
-    std::string out = pending_exception_->clazz != nullptr
-                          ? pending_exception_->clazz->PrettyName()
+    const auto& tls = Tls();
+    if (tls.pending_exception == nullptr) return {};
+    std::string out = tls.pending_exception->clazz != nullptr
+                          ? tls.pending_exception->clazz->PrettyName()
                           : std::string("<unknown exception>");
-    if (!last_error_.empty()) {
+    if (!tls.last_error.empty()) {
         out += " (";
-        out += last_error_;
+        out += tls.last_error;
         out += ")";
     }
-    if (!pending_exception_trace_.empty()) {
+    std::string trace = tls.pending_exception_trace;
+    if (trace.empty() && tls.pending_exception->clazz != nullptr) {
+        if (DexField* f_bt =
+                tls.pending_exception->clazz->FindInstanceField("backtrace", "Ljava/lang/Object;")) {
+            auto* bt = reinterpret_cast<DexArray*>(
+                tls.pending_exception->GetField<DexObject*>(f_bt->offset_or_slot));
+            trace = FormatBacktraceArray(bt);
+        }
+    }
+    if (!trace.empty()) {
         out += '\n';
-        out += pending_exception_trace_;
+        out += trace;
     }
     return out;
 }
 
 // Innermost Java frame's class; null when called from native with no frame.
 DexClass* Interpreter::CallerClass() const {
-    if (call_stack_.empty()) return nullptr;
-    const DexMethod* method = call_stack_.back().method;
+    const auto& call_stack = Tls().call_stack;
+    if (call_stack.empty()) return nullptr;
+    const DexMethod* method = call_stack.back().method;
     return method != nullptr ? method->declaring_class : nullptr;
 }
 
 void Interpreter::ThrowException(const char* descriptor, const std::string& message) {
-    // Old contract: a throw always overwrites (the JVM propagates the NEW
-    // exception and suppresses the old). A preserve-first variant that kept
-    // the old exception hung clinit chains at boot: callers rely on the slot
-    // naming what just fired, and a cleanup throw must not be swallowed.
-    last_error_ = std::string(descriptor) + ": " + message;
-    pending_exception_trace_ = BuildStackTrace();
+    auto& tls = Tls();
+    tls.last_error = std::string(descriptor) + ": " + message;
+    tls.pending_exception_trace.clear();
 
-    // Record only; the owner logs caught vs uncaught later.
+    const bool is_stack_overflow =
+        std::strcmp(descriptor, "Ljava/lang/StackOverflowError;") == 0;
     std::fprintf(stderr, "[KuART][EXCEPTION] %s: %s\n", descriptor, message.c_str());
-    if (std::strcmp(descriptor, "Ljava/lang/StackOverflowError;") == 0) {
+    if (is_stack_overflow) {
+        tls.pending_exception_trace = BuildStackTrace();
         size_t end = 0;
-        for (int line = 0; line < 24 && end < pending_exception_trace_.size(); ++line) {
-            const size_t next = pending_exception_trace_.find('\n', end);
-            end = next == std::string::npos ? pending_exception_trace_.size() : next + 1;
+        for (int line = 0; line < 24 && end < tls.pending_exception_trace.size(); ++line) {
+            const size_t next = tls.pending_exception_trace.find('\n', end);
+            end = next == std::string::npos ? tls.pending_exception_trace.size() : next + 1;
         }
         std::fprintf(stderr, "[KuART][STACK-OVERFLOW]\n%.*s", static_cast<int>(end),
-                     pending_exception_trace_.c_str());
+                     tls.pending_exception_trace.c_str());
     }
-
 
     DexClass* klass = linker_ != nullptr ? linker_->FindClass(descriptor) : nullptr;
+    bool has_backtrace_field = false;
     if (klass != nullptr) {
-        pending_exception_ = linker_->AllocObject(klass);
-        if (pending_exception_ != nullptr) {
-            InitNativeThrowable(pending_exception_, message.c_str());
+        tls.pending_exception = linker_->AllocObject(klass);
+        if (tls.pending_exception != nullptr) {
+            InitNativeThrowable(tls.pending_exception, message.c_str());
+            has_backtrace_field =
+                klass->FindInstanceField("backtrace", "Ljava/lang/Object;") != nullptr;
         }
     }
-    if (pending_exception_ == nullptr) {
-        // No class exception in classpath (framework not loaded) -
-        // You still have to stop the method, using an empty object as a flag.
+    if (tls.pending_exception == nullptr) {
         static DexObject placeholder;
-        pending_exception_ = &placeholder;
+        tls.pending_exception = &placeholder;
+    }
+    if (!has_backtrace_field && tls.pending_exception_trace.empty()) {
+        tls.pending_exception_trace = BuildStackTrace();
     }
 }
 
 DexClass* Interpreter::ResolveClass(const DexMethod* context, uint32_t type_idx) {
     if (context == nullptr || context->dex_file == nullptr || linker_ == nullptr) return nullptr;
-    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
-        ? context->declaring_class->loader_id : linker_->CurrentLoader());
-    // Raw dex indices: validate before use (release libdex skips DCHECKs, and
-    // the uint16 truncation below would alias a large index onto an unrelated
-    // type). Malformed dex resolves to null, which every caller already handles.
     if (type_idx >= context->dex_file->NumTypeIds()) return nullptr;
-    const uint64_t generation = g_fastVirtualGeneration.load(std::memory_order_relaxed);
-    if (t_fastTypeGeneration != generation) {
-        std::fill_n(t_fastTypeCache, kFastTypeSlots, FastTypeSlot{});
-        t_fastTypeGeneration = generation;
-    }
+    auto& tls = Tls();
+    tls.SyncGeneration();
     const size_t slot = ((reinterpret_cast<uintptr_t>(context->dex_file) >> 4)
             ^ (type_idx * 31u)) % kFastTypeSlots;
-    const FastTypeSlot& cached = t_fastTypeCache[slot];
+    const FastTypeSlot& cached = tls.fast_type[slot];
     if (cached.index == type_idx && cached.dex == context->dex_file
             && cached.linker == linker_) return cached.klass;
+    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
+        ? context->declaring_class->loader_id : linker_->CurrentLoader());
     const char* descriptor =
         context->dex_file->StringByTypeIdx(art::dex::TypeIndex(static_cast<uint16_t>(type_idx)));
     if (descriptor == nullptr) return nullptr;
     DexClass* klass = linker_->FindClass(descriptor);
-    if (klass != nullptr) t_fastTypeCache[slot] = FastTypeSlot{linker_, context->dex_file, type_idx, klass};
+    if (klass != nullptr) tls.fast_type[slot] = FastTypeSlot{linker_, context->dex_file, type_idx, klass};
     return klass;
 }
 
 DexField* Interpreter::ResolveField(const DexMethod* context, uint32_t field_idx,
                                     bool is_static) {
     if (context == nullptr || context->dex_file == nullptr) return nullptr;
-    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
-        ? context->declaring_class->loader_id : linker_->CurrentLoader());
     const art::DexFile& dex_file = *context->dex_file;
     if (field_idx >= dex_file.NumFieldIds()) return nullptr;
-    // Keep resolved fields scoped to their DEX, executing class and runtime.
-    const uint64_t generation = g_fastVirtualGeneration.load(std::memory_order_relaxed);
-    if (t_fastFieldGeneration != generation) {
-        std::fill_n(t_fastFieldCache, kFastFieldSets, FastFieldSet{});
-        t_fastFieldGeneration = generation;
-    }
+    auto& tls = Tls();
+    tls.SyncGeneration();
     const size_t slot = ((reinterpret_cast<uintptr_t>(&dex_file) >> 3)
             ^ (reinterpret_cast<uintptr_t>(context->declaring_class) >> 3)
             ^ (field_idx * 31u) ^ static_cast<uint32_t>(is_static)) % kFastFieldSets;
-    FastFieldSet& bucket = t_fastFieldCache[slot];
+    FastFieldSet& bucket = tls.fast_field[slot];
     for (const FastFieldSlot& cached : bucket.ways) {
         if (cached.index == field_idx && cached.dex == &dex_file
                 && cached.owner == context->declaring_class && cached.linker == linker_
                 && cached.is_static == is_static) return cached.field;
     }
+    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
+        ? context->declaring_class->loader_id : linker_->CurrentLoader());
     const art::dex::FieldId& field_id = dex_file.GetFieldId(field_idx);
 
     const char* class_descriptor = dex_file.GetFieldDeclaringClassDescriptor(field_id);
@@ -334,7 +361,7 @@ bool Interpreter::CheckInstanceField(DexObject* obj, DexField* field, uint32_t w
         return false;
     }
     if (clazz == nullptr || field->declaring_class == nullptr ||
-        !clazz->IsSubClassOf(field->declaring_class)) {
+        (clazz != field->declaring_class && !clazz->IsSubClassOf(field->declaring_class))) {
         ThrowException("Ljava/lang/NoSuchFieldError;", "field does not belong to receiver class");
         return false;
     }
@@ -354,10 +381,28 @@ bool Interpreter::CheckInstanceField(DexObject* obj, DexField* field, uint32_t w
 DexMethod* Interpreter::ResolveMethod(const DexMethod* context, uint32_t method_idx,
                                       bool is_static, bool exact_owner) {
     if (context == nullptr || context->dex_file == nullptr) return nullptr;
-    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
-        ? context->declaring_class->loader_id : linker_->CurrentLoader());
     const art::DexFile& dex_file = *context->dex_file;
     if (method_idx >= dex_file.NumMethodIds()) return nullptr;
+    auto& tls = Tls();
+    tls.SyncGeneration();
+    const size_t slot = ((reinterpret_cast<uintptr_t>(&dex_file) >> 3)
+            ^ (reinterpret_cast<uintptr_t>(context->declaring_class) >> 3)
+            ^ (method_idx * 31u) ^ (static_cast<uint32_t>(is_static) << 1)
+            ^ static_cast<uint32_t>(exact_owner)) % kFastMethodSlots;
+    const FastMethodSlot& cached = tls.fast_method[slot];
+    if (cached.linker == linker_ && cached.dex == &dex_file && cached.owner == context->declaring_class
+            && cached.index == method_idx && cached.is_static == is_static
+            && cached.exact_owner == exact_owner) return cached.method;
+    if (!exact_owner) {
+        if (DexMethod* shared =
+                linker_->FindResolvedMethod(context->dex_file, method_idx, is_static)) {
+            tls.fast_method[slot] = FastMethodSlot{
+                linker_, &dex_file, context->declaring_class, method_idx, is_static, exact_owner, shared};
+            return shared;
+        }
+    }
+    DexClassLinker::LoaderScope loader_scope(linker_, context->declaring_class
+        ? context->declaring_class->loader_id : linker_->CurrentLoader());
     auto trace = [&](DexMethod* method, const char* source, const DexClass* owner = nullptr) {
         const auto& id = dex_file.GetMethodId(method_idx);
         char line[384];
@@ -370,30 +415,11 @@ DexMethod* Interpreter::ResolveMethod(const DexMethod* context, uint32_t method_
         RecordMethodResolution((uintptr_t)pthread_self(), line);
         return method;
     };
-    const uint64_t generation = g_fastVirtualGeneration.load(std::memory_order_relaxed);
-    if (t_fastMethodGeneration != generation) {
-        std::fill_n(t_fastMethodCache, kFastMethodSlots, FastMethodSlot{});
-        t_fastMethodGeneration = generation;
-    }
-    const size_t slot = ((reinterpret_cast<uintptr_t>(&dex_file) >> 3)
-            ^ (reinterpret_cast<uintptr_t>(context->declaring_class) >> 3)
-            ^ (method_idx * 31u) ^ (static_cast<uint32_t>(is_static) << 1)
-            ^ static_cast<uint32_t>(exact_owner)) % kFastMethodSlots;
-    const FastMethodSlot& cached = t_fastMethodCache[slot];
-    if (cached.linker == linker_ && cached.dex == &dex_file && cached.owner == context->declaring_class
-            && cached.index == method_idx && cached.is_static == is_static
-            && cached.exact_owner == exact_owner) return trace(cached.method, "fast-cache");
     auto remember = [&](DexMethod* method, const char* source, const DexClass* owner = nullptr) {
-        if (method != nullptr) t_fastMethodCache[slot] = FastMethodSlot{
+        if (method != nullptr) tls.fast_method[slot] = FastMethodSlot{
                 linker_, &dex_file, context->declaring_class, method_idx, is_static, exact_owner, method};
         return trace(method, source, owner);
     };
-    if (!exact_owner) {
-        if (DexMethod* cached =
-                linker_->FindResolvedMethod(context->dex_file, method_idx, is_static)) {
-            return remember(cached, "shared-cache");
-        }
-    }
     const art::dex::MethodId& method_id = dex_file.GetMethodId(method_idx);
 
     const char* class_descriptor =
@@ -522,7 +548,8 @@ bool Interpreter::InvokeProxyMethod(DexObject* proxy, DexMethod* method,
     // A real java.lang.reflect.Method for the interface method being proxied. Passing
     // null here would be simpler but breaks the common handler shape, which switches
     // on method.getName() and inspects getParameterTypes().
-    DexObject* method_object = LibCoreNewMethodObject(linker_, method);
+    GcHandleScope handles;
+    DexObject* method_object = handles.Hold(LibCoreNewMethodObject(linker_, method));
 
     // Arguments arrive with the receiver at index 0 for an instance method; the
     // handler expects only the declared parameters, each boxed.
@@ -533,9 +560,9 @@ bool Interpreter::InvokeProxyMethod(DexObject* proxy, DexMethod* method,
     size_t arg_index = first;
     for (const std::string& param : params) {
         if (arg_index >= num_args) break;
-        boxed.push_back(LibCoreBoxValue(this, param.c_str(), args[arg_index]));
-        // A long or double occupies two DexValue slots in the incoming array.
-        arg_index += (param == "J" || param == "D") ? 2 : 1;
+        boxed.push_back(handles.Hold(LibCoreBoxValue(this, param.c_str(), args[arg_index])));
+        // Incoming `args` packs each parameter (including long/double) into one DexValue.
+        ++arg_index;
     }
 
     DexArray* arg_array = LibCoreNewRefArray(linker_, "[Ljava/lang/Object;", boxed);
@@ -568,11 +595,70 @@ bool Interpreter::InvokeProxyMethod(DexObject* proxy, DexMethod* method,
     return true;
 }
 
+// Repeat of a call site whose target was validated for this receiver class: collect the
+// arguments and enter the bytecode callee directly. Returns false when the site misses,
+// leaving all checks to the full path.
+bool Interpreter::TryCachedInvoke(DexFrame* frame, const art::Instruction* inst, bool is_range,
+                                  bool is_static, bool* ok) {
+    auto& tls = Tls();
+    if (VmLockDepth() == 0 || tls.depth < 2) return false;
+    tls.SyncGeneration();
+    const FastInvokeSlot& entry = FastInvokeEntry(tls, inst);
+    if (entry.site != inst || entry.linker != linker_ || entry.caller != frame->method() ||
+        entry.target == nullptr) {
+        return false;
+    }
+    uint32_t arg_regs[art::Instruction::kMaxVarArgRegs];
+    uint32_t arg_count;
+    uint32_t first_reg = 0;
+    if (is_range) {
+        arg_count = inst->VRegA_3rc();
+        first_reg = inst->VRegC_3rc();
+    } else {
+        arg_count = inst->GetVarArgs(arg_regs);
+    }
+    const auto reg_at = [&](uint32_t i) { return is_range ? first_reg + i : arg_regs[i]; };
+    DexObject* receiver = nullptr;
+    if (!is_static) {
+        if (arg_count == 0) return false;
+        receiver = frame->GetRef(reg_at(0));
+        if (receiver == nullptr || receiver->clazz != entry.receiver) return false;
+    } else if (entry.receiver != nullptr) {
+        return false;
+    }
+    const DexMethod* target = entry.target;
+    // The callee's class was initialised when the entry was stored; recheck since the
+    // class could have been rebuilt.
+    if (is_static && target->declaring_class->status != DexClass::Status::kInitialized) return false;
+    if (arg_count > 8) return false;
+    const char* shorty = target->shorty;
+    if (shorty == nullptr) return false;
+    DexValue args[8];
+    size_t argc = 0;
+    uint32_t slot = 0;
+    if (!is_static) {
+        args[argc++] = DexValue::Ref(receiver);
+        slot = 1;
+    }
+    for (const char* p = shorty + 1; *p != '\0' && slot < arg_count; ++p) {
+        args[argc++] = frame->Get(reg_at(slot));
+        slot += (*p == 'J' || *p == 'D') ? 2 : 1;
+    }
+    const DexValue result = InvokeDirect(target, args, argc);
+    *ok = tls.pending_exception == nullptr;
+    if (*ok) frame->set_result(result);
+    return true;
+}
+
 bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bool is_range,
                               Instruction::Code opcode) {
     const uint32_t method_idx = is_range ? inst->VRegB_3rc() : inst->VRegB_35c();
     const bool is_static = opcode == Instruction::INVOKE_STATIC ||
                            opcode == Instruction::INVOKE_STATIC_RANGE;
+    {
+        bool ok = false;
+        if (TryCachedInvoke(frame, inst, is_range, is_static, &ok)) return ok;
+    }
     const bool exact_owner = opcode == Instruction::INVOKE_DIRECT ||
                              opcode == Instruction::INVOKE_DIRECT_RANGE ||
                              opcode == Instruction::INVOKE_SUPER ||
@@ -615,14 +701,15 @@ bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bo
     }
 
     // Static call triggers class initialization.
+    auto& tls = Tls();
     if (is_static) {
         EnsureInitialized(target->declaring_class);
-        if (HasPendingException()) return false;
+        if (tls.pending_exception != nullptr) return false;
     }
 
     // Wide values use two slots but one register; skip the second slot.
-    const char* shorty = nullptr;
-    if (target->dex_file != nullptr) {
+    const char* shorty = target->shorty;
+    if (shorty == nullptr && target->dex_file != nullptr) {
         shorty = target->dex_file->GetMethodShorty(
             target->dex_file->GetMethodId(target->dex_method_index));
     }
@@ -667,17 +754,55 @@ bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bo
     }
 
     // Dispatch virtually on the validated receiver class.
-    if (opcode == Instruction::INVOKE_VIRTUAL ||
+    if (opcode == Instruction::INVOKE_SUPER ||
+        opcode == Instruction::INVOKE_SUPER_RANGE) {
+        // Class super.m() dispatches from the caller's superclass; Java 8 Interface.super.m()
+        // targets the interface default method directly.
+        if (target->declaring_class == nullptr || !target->declaring_class->IsInterface()) {
+            const DexMethod* caller = frame->method();
+            DexClass* caller_super =
+                (caller != nullptr && caller->declaring_class != nullptr)
+                    ? caller->declaring_class->superclass
+                    : nullptr;
+            if (caller_super != nullptr) {
+                if (DexMethod* super_target =
+                        caller_super->FindVirtualMethod(target->name, target->signature)) {
+                    target = super_target;
+                }
+            }
+        }
+    } else if (opcode == Instruction::INVOKE_VIRTUAL ||
         opcode == Instruction::INVOKE_VIRTUAL_RANGE ||
         opcode == Instruction::INVOKE_INTERFACE ||
         opcode == Instruction::INVOKE_INTERFACE_RANGE) {
         DexClass* receiver_class =
             linker_ != nullptr ? linker_->ClassOfObject(receiver) : nullptr;
         if (receiver_class != nullptr) {
-            DexMethod* resolved = FastVirtualLookup(inst, receiver_class);
+            DexMethod* resolved = nullptr;
+            if ((opcode == Instruction::INVOKE_VIRTUAL ||
+                 opcode == Instruction::INVOKE_VIRTUAL_RANGE) &&
+                !receiver_class->is_proxy &&
+                !receiver_class->IsInterface() &&
+                target->declaring_class != nullptr &&
+                !target->declaring_class->IsInterface() &&
+                target->vtable_index != DexMethod::kInvalidVTableIndex &&
+                target->vtable_index < receiver_class->vtable.size()) {
+                DexMethod* cand = receiver_class->vtable[target->vtable_index];
+                if (cand != nullptr && !cand->IsAbstract() &&
+                    (cand == target ||
+                     (cand->name != nullptr && target->name != nullptr &&
+                      std::strcmp(cand->name, target->name) == 0 &&
+                      cand->signature != nullptr && target->signature != nullptr &&
+                      std::strcmp(cand->signature, target->signature) == 0))) {
+                    resolved = cand;
+                }
+            }
             if (resolved == nullptr) {
-                resolved = receiver_class->FindVirtualMethod(target->name, target->signature);
-                FastVirtualStore(inst, receiver_class, resolved);
+                resolved = FastVirtualLookup(tls, inst, receiver_class);
+                if (resolved == nullptr) {
+                    resolved = receiver_class->FindVirtualMethod(target->name, target->signature);
+                    FastVirtualStore(tls, inst, receiver_class, resolved);
+                }
             }
             if (resolved != nullptr) {
                 target = resolved;
@@ -698,6 +823,29 @@ bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bo
                 ThrowException("Ljava/lang/IncompatibleClassChangeError;", detail);
                 return false;
             }
+            // Per java.lang.reflect.Proxy spec, interface methods (including defaults) and
+            // Object.{equals,hashCode,toString} dispatch through InvocationHandler.invoke.
+            if (receiver_class->is_proxy && target->declaring_class != nullptr) {
+                const bool is_iface_method = target->declaring_class->IsInterface();
+                const bool is_proxy_object_method =
+                    target->declaring_class->descriptor != nullptr &&
+                    std::strcmp(target->declaring_class->descriptor, "Ljava/lang/Object;") == 0 &&
+                    target->name != nullptr && target->signature != nullptr &&
+                    ((std::strcmp(target->name, "equals") == 0 &&
+                      std::strcmp(target->signature, "(Ljava/lang/Object;)Z") == 0) ||
+                     (std::strcmp(target->name, "hashCode") == 0 &&
+                      std::strcmp(target->signature, "()I") == 0) ||
+                     (std::strcmp(target->name, "toString") == 0 &&
+                      std::strcmp(target->signature, "()Ljava/lang/String;") == 0));
+                if (is_iface_method || is_proxy_object_method) {
+                    DexValue proxy_result;
+                    if (InvokeProxyMethod(receiver, target, args, argc, &proxy_result)) {
+                        if (tls.pending_exception != nullptr) return false;
+                        frame->set_result(proxy_result);
+                        return true;
+                    }
+                }
+            }
         } else if (receiver != nullptr) {
             // Name both the method and the bad receiver for diagnosis.
             std::string detail = "invoke ";
@@ -715,10 +863,11 @@ bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bo
     }
 
     if (target->IsNative()) {
+        NativeMethodMonitorGuard sync_guard(linker_, target, args, argc);
         // Libcore natives run directly in C++, bypassing the JNI ABI.
         DexValue lib_result;
         if (LibCoreInvoke(this, target, args, argc, &lib_result)) {
-            if (HasPendingException()) return false;
+            if (tls.pending_exception != nullptr) return false;
             frame->set_result(lib_result);
             return true;
         }
@@ -728,13 +877,25 @@ bool Interpreter::InvokeMethod(DexFrame* frame, const art::Instruction* inst, bo
             return false;
         }
         const DexValue native_result = jni_env_->CallNative(target, args, argc);
-        if (HasPendingException()) return false;
+        if (tls.pending_exception != nullptr) return false;
         frame->set_result(native_result);
         return true;
     }
 
-    const DexValue result = Execute(target, args, argc);
-    if (HasPendingException()) return false;
+    // Plain bytecode callees skip the entry work only needed when entering from native code.
+    // telemetry_kind is decided on the first call through Execute(), so traced methods and
+    // never-seen methods keep the full path; callees above depth 3 are never traced by depth.
+    const bool direct = VmLockDepth() > 0 && tls.depth >= 2 && CanInvokeDirect(target);
+    if (direct && target->shorty != nullptr) {
+        // Remember the validated target for this site and receiver class. Static targets are
+        // stored only once their class is initialised; proxies never reach this point.
+        DexClass* receiver_class = receiver != nullptr ? receiver->clazz : nullptr;
+        if (!is_static || target->declaring_class->status == DexClass::Status::kInitialized) {
+            FastInvokeEntry(tls, inst) = FastInvokeSlot{inst, linker_, frame->method(), receiver_class, target};
+        }
+    }
+    const DexValue result = direct ? InvokeDirect(target, args, argc) : Execute(target, args, argc);
+    if (tls.pending_exception != nullptr) return false;
     frame->set_result(result);
     return true;
 }

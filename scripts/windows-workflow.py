@@ -329,12 +329,16 @@ def tests(args, root):
     if suite in ("all", "core"):
         binaries = sorted(p for p in build.glob("test_*") if p.is_file() and os.access(p, os.X_OK)
                           and p.name not in ("test_framework_startup", "test_surface_lifecycle",
-                                             "test_manifest_services", "test_kuart_android_tls", "test_native_callbacks"))
+                                             "test_manifest_services", "test_manifest_providers",
+                                             "test_java_only_launch", "test_kuart_android_tls",
+                                             "test_native_callbacks"))
         if not binaries:
             raise RuntimeError("No host test binaries found")
         for binary in binaries:
             extra = [binary.name.removeprefix("test_egl_backend_")] if binary.name.startswith("test_egl_backend_") else []
-            if binary.name in ("test_android_tts", "test_interpreter_entry_lock"):
+            if binary.name in ("test_android_tts", "test_interpreter_entry_lock", "test_jit_coverage",
+                               "test_heap_walk", "test_jni_global_refs", "test_gc_threads",
+                               "test_gc_mark"):
                 extra = [root / "framework/build/framework.dex"]
             command([binary, *extra], args.test_timeout, cwd=build)
     if suite in ("all", "framework"):

@@ -98,6 +98,9 @@ void* frame_pacer_instance_for_this_thread();
 void* frame_pacer_native_instance_for_this_thread();
 void frame_pacer_release_native_thread();
 void frame_pacer_post(void* instance, void* callback, void* data, uint64_t delay_ns);
+// As frame_pacer_post, returning false when the callback was not queued (the pacer is
+// stopping), so the caller keeps ownership of `data`.
+bool frame_pacer_post_checked(void* instance, void* callback, void* data, uint64_t delay_ns);
 void frame_pacer_add_refresh_callback(void* instance, void* callback, void* data);
 void frame_pacer_remove_refresh_callback(void* instance, void* callback, void* data);
 void frame_pacer_request_rate(float frame_rate);

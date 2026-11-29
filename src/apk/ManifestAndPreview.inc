@@ -201,9 +201,9 @@ ManifestInfo APKExtractor::parse_manifest_text(const char* data, std::size_t siz
                     currentExported.clear();
                 }
             } else {
-                commit(currentActivity);
-                commitActivity(!aliasTarget.empty() ? aliasTarget : currentActivity,
-                               tagName == "activity-alias");
+                const std::string resolved = !aliasTarget.empty() ? aliasTarget : currentActivity;
+                commit(resolved);
+                commitActivity(resolved, tagName == "activity-alias");
                 currentActivity.clear();
                 aliasTarget.clear();
                 currentExported.clear();

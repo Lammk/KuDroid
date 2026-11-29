@@ -257,6 +257,9 @@ void kudroid_dispatch_text_input(const char* utf8);
 /// relative to the cursor rather than inserting, and IME semantics differ.
 void kudroid_dispatch_delete_backward(void);
 
+/// Navigation back signal (KEYCODE_BACK) delivered to the active guest activity.
+void kudroid_dispatch_back(void);
+
 /// Records the directory the guest's .so files were scanned from, so a later query
 /// can name a library that exists on disk but was never loaded.
 void kudroid_set_native_lib_dir(const char* dir);

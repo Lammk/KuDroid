@@ -143,6 +143,18 @@ bool UnpackGuestVarargsToJvalues(const char* shorty, const GuestVarargs* registe
 bool UnpackGuestVaListToJvalues(const char* shorty, const void* guest_ap,
                                void* outJvalues, size_t maxOut);
 
+// Address of the guest's va_list structure, given the host va_list it arrived as: on Apple
+// targets va_list is a pointer to the guest's structure, on Linux AArch64 it is the
+// structure itself (passed by reference), elsewhere it decays to a pointer.
+template <typename VaList>
+inline const void* GuestVaListAddress(VaList& ap) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+    return &ap;
+#else
+    return reinterpret_cast<const void*>(ap);
+#endif
+}
+
 } // namespace
 
 // Format a guest's va_list, for the shims that receive one.

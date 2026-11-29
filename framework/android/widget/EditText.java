@@ -27,6 +27,9 @@ public class EditText extends TextView {
 
     public EditText(Context context, android.util.AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        setFocusableInTouchMode(true);
+        setClickable(true);
+        setLongClickable(true);
     }
 
     @Override

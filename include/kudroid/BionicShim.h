@@ -23,6 +23,8 @@ void kudroid_tls_set_template(const void* tls_template, size_t tls_filesz);
 // for R_AARCH64_TLS_TPREL64 / TLS_DTPREL64 relocations.
 size_t kudroid_tls_module_offset(void);
 
+uint64_t kudroid_tls_trap_count(void);
+
 #ifdef __cplusplus
 }
 #endif

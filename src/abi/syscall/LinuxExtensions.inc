@@ -183,7 +183,7 @@ extern "C" int bionic_prlimit64(pid_t pid, int resource, const void* new_limit, 
 #else
     const int darwin_resource = resource;
 #endif
-    struct rlimit host;
+    struct rlimit host{};
     if (darwin_resource < 0 || ::getrlimit(darwin_resource, &host) != 0) {
         if (old_limit) {
             auto* out = static_cast<GuestRlimit64*>(old_limit);
@@ -191,16 +191,18 @@ extern "C" int bionic_prlimit64(pid_t pid, int resource, const void* new_limit, 
         }
         return 0; // unmapped resource — return 0 gracefully
     }
-    if (new_limit) {
-        const auto* in = static_cast<const GuestRlimit64*>(new_limit);
-        host.rlim_cur = static_cast<rlim_t>(in->rlim_cur);
-        host.rlim_max = static_cast<rlim_t>(in->rlim_max);
-        ::setrlimit(darwin_resource, &host);
-    }
+    // Capture previous limits before applying new_limit and map RLIM_INFINITY.
     if (old_limit) {
         auto* out = static_cast<GuestRlimit64*>(old_limit);
-        out->rlim_cur = static_cast<uint64_t>(host.rlim_cur);
-        out->rlim_max = static_cast<uint64_t>(host.rlim_max);
+        out->rlim_cur = (host.rlim_cur == RLIM_INFINITY) ? UINT64_MAX : static_cast<uint64_t>(host.rlim_cur);
+        out->rlim_max = (host.rlim_max == RLIM_INFINITY) ? UINT64_MAX : static_cast<uint64_t>(host.rlim_max);
+    }
+    if (new_limit) {
+        const auto* in = static_cast<const GuestRlimit64*>(new_limit);
+        struct rlimit next{};
+        next.rlim_cur = (in->rlim_cur == UINT64_MAX) ? RLIM_INFINITY : static_cast<rlim_t>(in->rlim_cur);
+        next.rlim_max = (in->rlim_max == UINT64_MAX) ? RLIM_INFINITY : static_cast<rlim_t>(in->rlim_max);
+        ::setrlimit(darwin_resource, &next);
     }
     return 0;
 }

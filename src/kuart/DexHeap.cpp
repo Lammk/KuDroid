@@ -1,5 +1,6 @@
 #include "kudroid/kuart/DexHeap.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -8,6 +9,9 @@ namespace kuart {
 
 namespace {
 constexpr size_t kAlignment = 8;
+
+// Sum over live heaps, for diagnostics read without taking any heap lock.
+std::atomic<size_t> g_process_bytes{0};
 
 size_t RoundUpToAlignment(size_t n) {
     return (n + kAlignment - 1) & ~(kAlignment - 1);
@@ -19,7 +23,10 @@ DexHeap::~DexHeap() {
         std::free(b.memory);
     }
     blocks_.clear();
+    g_process_bytes.fetch_sub(bytes_allocated_, std::memory_order_relaxed);
 }
+
+size_t DexHeap::ProcessBytes() { return g_process_bytes.load(std::memory_order_relaxed); }
 
 void* DexHeap::Allocate(size_t bytes) {
     if (bytes == 0 || bytes > SIZE_MAX - (kAlignment - 1)) return nullptr;
@@ -33,6 +40,7 @@ void* DexHeap::Allocate(size_t bytes) {
             void* p = tail.memory + tail.used;
             tail.used += need;
             bytes_allocated_ += need;
+            g_process_bytes.fetch_add(need, std::memory_order_relaxed);
             return p;
         }
     }
@@ -43,7 +51,12 @@ void* DexHeap::Allocate(size_t bytes) {
     if (memory == nullptr) return nullptr;
 
     blocks_.push_back(Block{memory, need, capacity});
+    if (need > kBlockSize && blocks_.size() >= 2) {
+        // Keep the active bump block at the tail so remaining space stays usable.
+        std::swap(blocks_[blocks_.size() - 1], blocks_[blocks_.size() - 2]);
+    }
     bytes_allocated_ += need;
+    g_process_bytes.fetch_add(need, std::memory_order_relaxed);
     return memory;
 }
 

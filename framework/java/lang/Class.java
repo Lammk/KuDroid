@@ -140,13 +140,9 @@ public final class Class<T> implements java.lang.reflect.Type, java.lang.reflect
         return new Package(pkg);
     }
 
-    public boolean isAnnotation() {
-        return false;
-    }
+    public native boolean isAnnotation();
 
-    public boolean isSynthetic() {
-        return false;
-    }
+    public native boolean isSynthetic();
 
     public T cast(Object obj) {
         if (obj != null && !isInstance(obj)) {
@@ -298,17 +294,68 @@ public final class Class<T> implements java.lang.reflect.Type, java.lang.reflect
         while (c != null) {
             java.lang.reflect.Field[] all = c.getDeclaredFields();
             for (int i = 0; i < all.length; i++) {
-                if (all[i].getName().equals(name)) {
+                if ((all[i].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0
+                        && all[i].getName().equals(name)) {
                     return all[i];
                 }
             }
+            java.lang.reflect.Field ifaceField = findInterfaceField(c, name);
+            if (ifaceField != null) return ifaceField;
             c = c.getSuperclass();
         }
         throw new NoSuchFieldException(getName() + "." + name);
     }
 
+    private static java.lang.reflect.Field findInterfaceField(Class<?> c, String name) {
+        Class<?>[] ifaces = c.getInterfaces();
+        for (int i = 0; i < ifaces.length; i++) {
+            if (ifaces[i] == null) continue;
+            java.lang.reflect.Field[] all = ifaces[i].getDeclaredFields();
+            for (int j = 0; j < all.length; j++) {
+                if ((all[j].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0
+                        && all[j].getName().equals(name)) {
+                    return all[j];
+                }
+            }
+            java.lang.reflect.Field deeper = findInterfaceField(ifaces[i], name);
+            if (deeper != null) return deeper;
+        }
+        return null;
+    }
+
     public java.lang.reflect.Field[] getFields() {
-        return getDeclaredFields();
+        java.util.ArrayList<java.lang.reflect.Field> out =
+                new java.util.ArrayList<java.lang.reflect.Field>();
+        Class<?> c = this;
+        while (c != null) {
+            java.lang.reflect.Field[] all = c.getDeclaredFields();
+            for (int i = 0; i < all.length; i++) {
+                if ((all[i].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0) {
+                    out.add(all[i]);
+                }
+            }
+            collectInterfaceFields(c, out);
+            c = c.getSuperclass();
+        }
+        java.lang.reflect.Field[] arr = new java.lang.reflect.Field[out.size()];
+        for (int i = 0; i < arr.length; i++) arr[i] = out.get(i);
+        return arr;
+    }
+
+    private static void collectInterfaceFields(
+            Class<?> c, java.util.ArrayList<java.lang.reflect.Field> out) {
+        Class<?>[] ifaces = c.getInterfaces();
+        for (int i = 0; i < ifaces.length; i++) {
+            if (ifaces[i] == null) continue;
+            java.lang.reflect.Field[] all = ifaces[i].getDeclaredFields();
+            for (int j = 0; j < all.length; j++) {
+                if ((all[j].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0
+                        && !out.contains(all[j])) {
+                    out.add(all[j]);
+                }
+            }
+            collectInterfaceFields(ifaces[i], out);
+        }
     }
 
     public java.lang.reflect.Constructor<T> getDeclaredConstructor(Class<?>... parameterTypes)
@@ -324,15 +371,41 @@ public final class Class<T> implements java.lang.reflect.Type, java.lang.reflect
 
     public java.lang.reflect.Constructor<T> getConstructor(Class<?>... parameterTypes)
             throws NoSuchMethodException {
-        return getDeclaredConstructor(parameterTypes);
+        java.lang.reflect.Constructor<T> ctor = getDeclaredConstructor(parameterTypes);
+        if ((ctor.getModifiers() & java.lang.reflect.Modifier.PUBLIC) == 0) {
+            throw new NoSuchMethodException(getName() + ".<init>");
+        }
+        return ctor;
     }
 
+    @SuppressWarnings("unchecked")
     public java.lang.reflect.Constructor<T>[] getConstructors() {
-        return getDeclaredConstructors();
+        java.lang.reflect.Constructor<T>[] all = getDeclaredConstructors();
+        int count = 0;
+        for (int i = 0; i < all.length; i++) {
+            if ((all[i].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0) count++;
+        }
+        if (count == all.length) return all;
+        java.lang.reflect.Constructor<T>[] pub = new java.lang.reflect.Constructor[count];
+        int idx = 0;
+        for (int i = 0; i < all.length; i++) {
+            if ((all[i].getModifiers() & java.lang.reflect.Modifier.PUBLIC) != 0) {
+                pub[idx++] = all[i];
+            }
+        }
+        return pub;
     }
 
+    @SuppressWarnings("unchecked")
     public T[] getEnumConstants() {
-        return null;
+        if (!isEnum()) return null;
+        try {
+            java.lang.reflect.Method values = getDeclaredMethod("values");
+            values.setAccessible(true);
+            return (T[]) values.invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public java.io.InputStream getResourceAsStream(String name) {
@@ -377,9 +450,18 @@ public final class Class<T> implements java.lang.reflect.Type, java.lang.reflect
         return true;
     }
 
-    // Annotations are not retained in the loaded classes: every element reads as unannotated.
     public <A extends java.lang.annotation.Annotation> A getAnnotation(Class<A> annotationClass) {
         if (annotationClass == null) throw new NullPointerException();
+        A result = getDeclaredAnnotation(annotationClass);
+        if (result != null) return result;
+        if (!isInterface() && annotationClass.isAnnotationPresent(java.lang.annotation.Inherited.class)) {
+            Class<?> sup = getSuperclass();
+            while (sup != null) {
+                result = sup.getDeclaredAnnotation(annotationClass);
+                if (result != null) return result;
+                sup = sup.getSuperclass();
+            }
+        }
         return null;
     }
 
@@ -387,22 +469,60 @@ public final class Class<T> implements java.lang.reflect.Type, java.lang.reflect
         return getAnnotation(annotationClass) != null;
     }
 
+    @SuppressWarnings("unchecked")
     public <A extends java.lang.annotation.Annotation> A getDeclaredAnnotation(Class<A> annotationClass) {
-        return getAnnotation(annotationClass);
+        if (annotationClass == null) throw new NullPointerException();
+        for (java.lang.annotation.Annotation ann : getDeclaredAnnotations()) {
+            if (ann != null && annotationClass.equals(ann.annotationType())) {
+                return (A) ann;
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")
     public <A extends java.lang.annotation.Annotation> A[] getAnnotationsByType(Class<A> annotationClass) {
+        if (annotationClass == null) throw new NullPointerException();
+        A ann = getAnnotation(annotationClass);
+        if (ann != null) {
+            A[] arr = (A[]) java.lang.reflect.Array.newInstance(annotationClass, 1);
+            arr[0] = ann;
+            return arr;
+        }
         return (A[]) java.lang.reflect.Array.newInstance(annotationClass, 0);
     }
 
     public java.lang.annotation.Annotation[] getAnnotations() {
-        return new java.lang.annotation.Annotation[0];
+        java.lang.annotation.Annotation[] declared = getDeclaredAnnotations();
+        if (isInterface()) return declared;
+        Class<?> sup = getSuperclass();
+        if (sup == null) return declared;
+        java.util.ArrayList<java.lang.annotation.Annotation> list =
+                new java.util.ArrayList<java.lang.annotation.Annotation>();
+        java.util.HashSet<Class<?>> seen = new java.util.HashSet<Class<?>>();
+        for (java.lang.annotation.Annotation a : declared) {
+            if (a != null) {
+                list.add(a);
+                seen.add(a.annotationType());
+            }
+        }
+        while (sup != null) {
+            for (java.lang.annotation.Annotation a : sup.getDeclaredAnnotations()) {
+                if (a != null) {
+                    Class<?> type = a.annotationType();
+                    if (!seen.contains(type) &&
+                            type.isAnnotationPresent(java.lang.annotation.Inherited.class)) {
+                        list.add(a);
+                        seen.add(type);
+                    }
+                }
+            }
+            sup = sup.getSuperclass();
+        }
+        return list.toArray(new java.lang.annotation.Annotation[0]);
     }
 
-    public java.lang.annotation.Annotation[] getDeclaredAnnotations() {
-        return new java.lang.annotation.Annotation[0];
-    }
+    public native java.lang.annotation.Annotation[] getDeclaredAnnotations();
 
     public java.lang.reflect.TypeVariable<Class<T>>[] getTypeParameters() {
         @SuppressWarnings("unchecked")

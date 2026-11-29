@@ -3,7 +3,7 @@ package android.database.sqlite;
 import java.util.ArrayList;
 
 /** A compiled-on-demand statement with remembered bindings (1-based, as in SQLite). */
-public abstract class SQLiteProgram {
+public abstract class SQLiteProgram extends SQLiteClosable {
     private final SQLiteDatabase mDatabase;
     private final String mSql;
     private final ArrayList<Object> mBindArgs = new ArrayList<>();
@@ -49,7 +49,10 @@ public abstract class SQLiteProgram {
 
     public void clearBindings() { mBindArgs.clear(); }
 
-    public void close() {}
+    @Override
+    protected void onAllReferencesReleased() {
+        clearBindings();
+    }
 
     /** Compiles the statement and applies the remembered bindings; the caller finalizes it. */
     final long prepareBound() {

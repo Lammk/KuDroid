@@ -25,7 +25,7 @@ lines = [
     '#include <cstdint>',
     '',
     f'static const size_t g_framework_dex_size = {len(data)};',
-    'static const uint8_t g_framework_dex_bytes[] = {',
+    'alignas(4) static const uint8_t g_framework_dex_bytes[] = {',
 ]
 for i in range(0, len(data), 12):
     lines.append('    ' + ', '.join(f'0x{b:02x}' for b in data[i:i + 12]) + ',')

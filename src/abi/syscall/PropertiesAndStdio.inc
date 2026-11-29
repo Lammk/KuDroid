@@ -46,17 +46,18 @@ static void* bionic_thread_wrapper(void* rawArgs) {
 extern "C" int bionic_pthread_create(pthread_t* thread, void* attr, void* (*start_routine)(void*), void* arg) {
     BionicThreadArgs* args = new BionicThreadArgs{start_routine, arg};
 
-    // Ensure adequate guest thread stack size for runtime interpreters and deep engine frames.
-    // Darwin default stack is only 512KB.
-    constexpr size_t kMinGuestStackSize = 16 * 1024 * 1024;
+    // Default to 2 MiB (above Bionic's 1 MiB and Darwin's 512 KiB) so host
+    // frameworks and interpreter frames fit without exhausting process VA space.
+    constexpr size_t kDefaultGuestStackSize = 2 * 1024 * 1024;
+    constexpr size_t kMinGuestStackSize = 1 * 1024 * 1024;
     pthread_attr_t hostAttr;
     ::pthread_attr_init(&hostAttr);
 
-    size_t stackSize = kMinGuestStackSize;
+    size_t stackSize = kDefaultGuestStackSize;
     if (attr) {
         const auto* a = static_cast<const BionicPthreadAttr*>(attr);
-        if (a->stack_size > kMinGuestStackSize) {
-            stackSize = a->stack_size;
+        if (a->stack_size > 0) {
+            stackSize = std::max(a->stack_size, kMinGuestStackSize);
         }
         if (a->flags & 0x1) { // PTHREAD_CREATE_DETACHED
             ::pthread_attr_setdetachstate(&hostAttr, PTHREAD_CREATE_DETACHED);
@@ -228,6 +229,22 @@ extern "C" int bionic_system_property_foreach(
 extern "C" int bionic_dl_iterate_phdr(
     int (*callback)(void* info, size_t size, void* data), void* data) {
     return kudroid_iterate_guest_phdrs(callback, data);
+}
+
+// Resolve guest ELF addresses first so callers receive the mapped ELF header and symbol info.
+extern "C" int bionic_dladdr(const void* addr, Dl_info* info) {
+    static_assert(sizeof(Dl_info) == 4 * sizeof(void*), "Dl_info layout mismatch");
+    static_assert(offsetof(Dl_info, dli_fname) == 0, "dli_fname offset mismatch");
+    static_assert(offsetof(Dl_info, dli_fbase) == sizeof(void*), "dli_fbase offset mismatch");
+    static_assert(offsetof(Dl_info, dli_sname) == 2 * sizeof(void*), "dli_sname offset mismatch");
+    static_assert(offsetof(Dl_info, dli_saddr) == 3 * sizeof(void*), "dli_saddr offset mismatch");
+    if (!addr || !info) return 0;
+    std::memset(info, 0, sizeof(*info));
+    const int nonBlocking = kudroid::guest_async_handler_active() ? 1 : 0;
+    if (kudroid_dladdr_guest_module(addr, info, nonBlocking) != 0) {
+        return 1;
+    }
+    return ::dladdr(addr, info);
 }
 
 // lseek64 — 64-bit file seek (on Darwin/iOS lseek is already 64-bit)
@@ -551,39 +568,39 @@ extern "C" size_t bionic_ctype_get_mb_cur_max() {
 }
 
 // ============================================================================
-// _ctype_ — character classification table (Bionic-compatible)
+// _ctype_ — 1-byte Bionic character classification table
+// Bitmasks match Bionic <ctype.h>: U=0x01 L=0x02 D=0x04 S=0x08 P=0x10 C=0x20 X=0x40 B=0x80
+// Indexed as (_ctype_ + 1)[c], so slot 0 is EOF (-1) and slot 1+c is ASCII byte c.
 // ============================================================================
-static const unsigned short g_bionic_ctype_[257] = {
-    0, // EOF slot
-    // 0x00-0x08: control chars
+static const unsigned char g_bionic_ctype_[257] = {
+    0x00, // EOF (-1)
+    // 0x00-0x08: control
     0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-    // 0x09: tab (control + blank + space)
-    0x20 | 0x01 | 0x40,
-    // 0x0A-0x0D: control + space (newline, vtab, formfeed, carriage return)
-    0x20 | 0x01, 0x20 | 0x01, 0x20 | 0x01, 0x20 | 0x01,
+    // 0x09-0x0D: control + space (\t, \n, \v, \f, \r)
+    0x20 | 0x08, 0x20 | 0x08, 0x20 | 0x08, 0x20 | 0x08, 0x20 | 0x08,
     // 0x0E-0x1F: control
     0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
     0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-    // 0x20: space
-    0x01 | 0x40,
+    // 0x20: space + printable blank
+    0x08 | 0x80,
     // 0x21-0x2F: punctuation
     0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
     // 0x30-0x39: digits
     0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
     // 0x3A-0x40: punctuation
     0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-    // 0x41-0x46: uppercase hex
-    0x02 | 0x80, 0x02 | 0x80, 0x02 | 0x80, 0x02 | 0x80, 0x02 | 0x80, 0x02 | 0x80,
-    // 0x47-0x5A: uppercase
-    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
-    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    // 0x41-0x46: uppercase hex ('A'-'F')
+    0x01 | 0x40, 0x01 | 0x40, 0x01 | 0x40, 0x01 | 0x40, 0x01 | 0x40, 0x01 | 0x40,
+    // 0x47-0x5A: uppercase ('G'-'Z')
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     // 0x5B-0x60: punctuation
     0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-    // 0x61-0x66: lowercase hex
-    0x08 | 0x80, 0x08 | 0x80, 0x08 | 0x80, 0x08 | 0x80, 0x08 | 0x80, 0x08 | 0x80,
-    // 0x67-0x7A: lowercase
-    0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
-    0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+    // 0x61-0x66: lowercase hex ('a'-'f')
+    0x02 | 0x40, 0x02 | 0x40, 0x02 | 0x40, 0x02 | 0x40, 0x02 | 0x40, 0x02 | 0x40,
+    // 0x67-0x7A: lowercase ('g'-'z')
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
     // 0x7B-0x7E: punctuation
     0x10, 0x10, 0x10, 0x10,
     // 0x7F: DEL (control)
@@ -599,8 +616,8 @@ static const unsigned short g_bionic_ctype_[257] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
 
-// Global pointer as expected by Android binaries for the data symbol
-const unsigned short* g_ctype_ptr = &g_bionic_ctype_[1];
+// Exported pointer matching Bionic's `extern const char* _ctype_;` (points at slot 0 / EOF).
+const char* g_ctype_ptr = reinterpret_cast<const char*>(&g_bionic_ctype_[0]);
 
 // ============================================================================
 // pthread_condattr_setclock — set clock for condition variable

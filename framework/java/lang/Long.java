@@ -117,6 +117,34 @@ public final class Long extends Number implements Comparable<Long> {
         return a < b ? -1 : (a == b ? 0 : 1);
     }
 
+    public static int compareUnsigned(long x, long y) {
+        return compare(x + MIN_VALUE, y + MIN_VALUE);
+    }
+
+    public static long divideUnsigned(long dividend, long divisor) {
+        if (divisor < 0L) {
+            return compareUnsigned(dividend, divisor) < 0 ? 0L : 1L;
+        }
+        if (dividend >= 0L) {
+            return dividend / divisor;
+        }
+        long q = ((dividend >>> 1) / divisor) << 1;
+        long r = dividend - q * divisor;
+        return q + (compareUnsigned(r, divisor) >= 0 ? 1L : 0L);
+    }
+
+    public static long remainderUnsigned(long dividend, long divisor) {
+        if (divisor < 0L) {
+            return compareUnsigned(dividend, divisor) < 0 ? dividend : dividend - divisor;
+        }
+        if (dividend >= 0L) {
+            return dividend % divisor;
+        }
+        long q = ((dividend >>> 1) / divisor) << 1;
+        long r = dividend - q * divisor;
+        return r - (compareUnsigned(r, divisor) >= 0 ? divisor : 0L);
+    }
+
     public static long max(long a, long b) {
         return a > b ? a : b;
     }

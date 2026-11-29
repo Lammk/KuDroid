@@ -16,6 +16,7 @@ final class Formatter {
         }
         StringBuilder out = new StringBuilder(format.length() + 16);
         int argIndex = 0;
+        int lastArgIndex = -1;
         int i = 0;
         int n = format.length();
         while (i < n) {
@@ -41,6 +42,25 @@ final class Formatter {
                 continue;
             }
 
+            // Positional argument index (e.g. %1$s) or relative index (%<s).
+            int explicitIndex = -1;
+            boolean relativeIndex = false;
+            if (format.charAt(i) == '<') {
+                relativeIndex = true;
+                i++;
+            } else if (format.charAt(i) >= '1' && format.charAt(i) <= '9') {
+                int j = i;
+                int parsed = 0;
+                while (j < n && Character.isDigit(format.charAt(j))) {
+                    parsed = parsed * 10 + (format.charAt(j) - '0');
+                    j++;
+                }
+                if (j < n && format.charAt(j) == '$') {
+                    explicitIndex = parsed - 1;
+                    i = j + 1;
+                }
+            }
+
             boolean leftAlign = false;
             boolean zeroPad = false;
             boolean plusSign = false;
@@ -52,7 +72,7 @@ final class Formatter {
                     zeroPad = true;
                 } else if (f == '+') {
                     plusSign = true;
-                } else if (f != ' ' && f != ',' && f != '#') {
+                } else if (f != ' ' && f != ',' && f != '#' && f != '(') {
                     break;
                 }
                 i++;
@@ -80,7 +100,17 @@ final class Formatter {
             char conv = format.charAt(i);
             i++;
 
-            Object arg = (args != null && argIndex < args.length) ? args[argIndex++] : null;
+            int resolvedIndex;
+            if (relativeIndex) {
+                resolvedIndex = lastArgIndex;
+            } else if (explicitIndex >= 0) {
+                resolvedIndex = explicitIndex;
+            } else {
+                resolvedIndex = argIndex++;
+            }
+            lastArgIndex = resolvedIndex;
+            Object arg = (args != null && resolvedIndex >= 0 && resolvedIndex < args.length)
+                    ? args[resolvedIndex] : null;
             String piece = convert(conv, arg, precision, plusSign);
             out.append(pad(piece, width, leftAlign, zeroPad));
         }

@@ -45,6 +45,12 @@ static int translate_linux_open_flags(int flags) {
     if (flags & 0x200) host_flags |= O_TRUNC;
     if (flags & 0x400) host_flags |= O_APPEND;
     if (flags & 0x800) host_flags |= O_NONBLOCK;
+#if defined(O_DIRECTORY)
+    if (flags & 0x4000) host_flags |= O_DIRECTORY;
+#endif
+#if defined(O_NOFOLLOW)
+    if (flags & 0x8000) host_flags |= O_NOFOLLOW;
+#endif
 #if defined(O_CLOEXEC)
     if (flags & 0x80000) host_flags |= O_CLOEXEC;
 #endif
@@ -158,6 +164,7 @@ void VFSPathRemapper::setPackageName(const std::string& packageName) {
     {
         std::lock_guard<std::mutex> lock(initMutex_);
         packageName_ = packageName;
+        packageGeneration_.fetch_add(1, std::memory_order_release);
     }
     // Write through immediately: init may have already materialized generics.
     const std::string cmdline = androidRoot_ + "/proc/self/cmdline";
@@ -165,25 +172,26 @@ void VFSPathRemapper::setPackageName(const std::string& packageName) {
         std::fwrite(packageName.c_str(), 1, packageName.size() + 1, out);
         std::fclose(out);
     }
+    const long pid = static_cast<long>(::getpid());
     const std::string stat =
         androidRoot_ + "/proc/self/stat";
     if (FILE* out = std::fopen(stat.c_str(), "w")) {
         std::fprintf(out,
-                     "1 (%s) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 "
+                     "%ld (%s) S 0 %ld %ld 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 "
                      "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                     packageName.c_str());
+                     pid, packageName.c_str(), pid, pid);
         std::fclose(out);
     }
     const std::string status = androidRoot_ + "/proc/self/status";
     if (FILE* out = std::fopen(status.c_str(), "w")) {
         std::fprintf(out,
-                     "Name:\t%s\nState:\tS (sleeping)\nTgid:\t1\nPid:\t1\nPPid:\t0\n"
+                     "Name:\t%s\nState:\tS (sleeping)\nTgid:\t%ld\nPid:\t%ld\nPPid:\t0\n"
                      "TracerPid:\t0\nUid:\t10000\t10000\t10000\t10000\n"
                      "Gid:\t10000\t10000\t10000\t10000\nThreads:\t1\n"
                      "SigQ:\t0/2080\nSigPnd:\t0000000000000000\n"
                      "SigBlk:\t0000000000000000\nSigIgn:\t0000000000001000\n"
                      "SigCgt:\t00000000000085f8\n",
-                     packageName.c_str());
+                     packageName.c_str(), pid, pid);
         std::fclose(out);
     }
 }
@@ -247,6 +255,7 @@ void VFSPathRemapper::setDocumentsDirectory(const std::string& documentsDirector
         documentsDirectory_ = documentsDirectory;
         androidRoot_ = flatRoot ? documentsDirectory_ : documentsDirectory_ + "/android_root";
         canonicalRoot_.clear();
+        packageGeneration_.fetch_add(1, std::memory_order_release);
         // The tree has to be built under the new root, so the previous run does not
         // count. Swift calls this after the container path is known, which is normally
         // before any guest file access.

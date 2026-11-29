@@ -273,6 +273,12 @@ public class Window {
         return mSurfaceReady && mWidth > 0 && mHeight > 0;
     }
 
+    public boolean hasSurfaceCallbacks() {
+        synchronized (mSurfaceLock) {
+            return !mSurfaceCallbacks.isEmpty();
+        }
+    }
+
     private int mLaidWidth;
     private int mLaidHeight;
     private long mDrawingTime;

@@ -1,5 +1,9 @@
 namespace {
 
+DexArray* GetClassDeclaredAnnotations(Interpreter* interp, DexClass* klass);
+DexArray* GetFieldDeclaredAnnotations(Interpreter* interp, DexField* field);
+DexArray* GetMethodDeclaredAnnotations(Interpreter* interp, DexMethod* method);
+
 const char* GetStringUtf8(const DexValue& val) {
     if (val.l == nullptr) return "";
     auto* str = reinterpret_cast<DexString*>(val.l);
@@ -146,16 +150,93 @@ private:
     uint32_t count_ = 0;
 };
 
-// Overwrites the DexString payload of an already allocated object. String
-// constructors are Java code calling an init* native, so the object exists
-// before its characters are known.
-void InitStringFrom(DexClassLinker* linker, DexObject* self, const std::string& utf8) {
+uint32_t EnsureUtf16Length(DexString* str) {
+    if (str == nullptr || str->utf8 == nullptr) return 0;
+    if (str->ascii) return str->length;
+    if (str->utf16_length_computed) return str->utf16_length;
+    str->utf16_length = Utf16Length(str->utf8, str->length);
+    str->utf16_length_computed = true;
+    return str->utf16_length;
+}
+
+int32_t ComputeStringHash(DexString* str) {
+    if (str == nullptr || str->utf8 == nullptr) return 0;
+    if (str->hash_computed) return str->hash;
+    uint32_t h = 0;
+    if (str->ascii) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(str->utf8);
+        for (uint32_t i = 0; i < str->length; ++i) {
+            h = 31u * h + bytes[i];
+        }
+    } else {
+        const char* utf8 = str->utf8;
+        const uint32_t bytes = str->length;
+        for (uint32_t i = 0; i < bytes;) {
+            const auto b0 = static_cast<unsigned char>(utf8[i]);
+            uint32_t cp;
+            uint32_t len;
+            if (b0 < 0x80) {
+                cp = b0;
+                len = 1;
+            } else if ((b0 & 0xE0) == 0xC0) {
+                cp = b0 & 0x1Fu;
+                len = 2;
+            } else if ((b0 & 0xF0) == 0xE0) {
+                cp = b0 & 0x0Fu;
+                len = 3;
+            } else {
+                cp = b0 & 0x07u;
+                len = 4;
+            }
+            if (i + len > bytes) {
+                h = 31u * h + 0xFFFDu;
+                break;
+            }
+            for (uint32_t k = 1; k < len; ++k) {
+                cp = (cp << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3Fu);
+            }
+            i += len;
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                h = 31u * h + (0xD800u + (cp >> 10));
+                h = 31u * h + (0xDC00u + (cp & 0x3FFu));
+            } else {
+                h = 31u * h + cp;
+            }
+        }
+    }
+    str->hash = static_cast<int32_t>(h);
+    str->hash_computed = true;
+    return str->hash;
+}
+
+// Overwrites the DexString payload of an already allocated object without
+// allocating a throwaway duplicate DexString wrapper.
+void InitStringFrom(DexClassLinker* linker, DexObject* self, const char* data, size_t size) {
+    if (linker == nullptr || self == nullptr) return;
     auto* str = reinterpret_cast<DexString*>(self);
-    DexString* fresh = linker->NewString(utf8);
-    if (fresh == nullptr) return;
-    str->utf8 = fresh->utf8;
-    str->length = fresh->length;
-    str->ascii = fresh->ascii;
+    char* copy = linker->AllocStringPayload(size + 1);
+    if (copy == nullptr) return;
+    if (size > 0 && data != nullptr) std::memcpy(copy, data, size);
+    copy[size] = '\0';
+    bool ascii = true;
+    for (size_t i = 0; i < size; ++i) {
+        if (static_cast<unsigned char>(copy[i]) >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+    str->utf8 = copy;
+    str->length = static_cast<uint32_t>(size);
+    str->ascii = ascii;
+    str->utf16_length = ascii ? str->length : 0;
+    str->utf16_length_computed = ascii;
+    str->hash = 0;
+    str->hash_computed = false;
+}
+
+void InitStringFrom(DexClassLinker* linker, DexObject* self, const std::string& utf8) {
+    InitStringFrom(linker, self, utf8.data(), utf8.size());
 }
 
 // java.lang.Object
@@ -561,6 +642,7 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
         std::string desc;
         if (class_name[0] == '[') {
             desc = class_name;
+            std::replace(desc.begin(), desc.end(), '.', '/');
         } else {
             desc = "L";
             for (const char* p = class_name; *p; ++p) {
@@ -596,7 +678,28 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
     DexClassLinker::LoaderScope scope(linker, klass ? klass->loader_id : linker->CurrentLoader());
 
     if (std::strcmp(name, "getName") == 0) {
-        std::string pretty = klass ? klass->PrettyName() : "java.lang.Object";
+        std::string pretty = "java.lang.Object";
+        if (klass != nullptr && klass->descriptor != nullptr) {
+            if (klass->is_primitive) {
+                switch (klass->descriptor[0]) {
+                    case 'Z': pretty = "boolean"; break;
+                    case 'B': pretty = "byte"; break;
+                    case 'C': pretty = "char"; break;
+                    case 'S': pretty = "short"; break;
+                    case 'I': pretty = "int"; break;
+                    case 'J': pretty = "long"; break;
+                    case 'F': pretty = "float"; break;
+                    case 'D': pretty = "double"; break;
+                    case 'V': pretty = "void"; break;
+                    default: pretty = klass->PrettyName(); break;
+                }
+            } else if (klass->is_array) {
+                pretty = klass->descriptor;
+                std::replace(pretty.begin(), pretty.end(), '/', '.');
+            } else {
+                pretty = klass->PrettyName();
+            }
+        }
         result->l = linker->NewString(pretty.c_str());
         return true;
     }
@@ -612,6 +715,18 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
         *result = DexValue::Int(klass && klass->IsInterface() ? 1 : 0);
         return true;
     }
+    if (std::strcmp(name, "isAnnotation") == 0) {
+        *result = DexValue::Int(klass && (klass->access_flags & art::kAccAnnotation) != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "isSynthetic") == 0) {
+        *result = DexValue::Int(klass && (klass->access_flags & art::kAccSynthetic) != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(name, "getDeclaredAnnotations") == 0) {
+        result->l = GetClassDeclaredAnnotations(interp, klass);
+        return true;
+    }
     if (std::strcmp(name, "isArray") == 0) {
         *result = DexValue::Int(klass && klass->is_array ? 1 : 0);
         return true;
@@ -621,18 +736,11 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
         return true;
     }
     if (std::strcmp(name, "isEnum") == 0) {
-        // No ACC_ENUM bit is exposed here; enum classes are exactly those whose
-        // superclass chain reaches java.lang.Enum.
-        DexClass* super = klass != nullptr ? klass->superclass : nullptr;
-        bool is_enum = false;
-        while (super != nullptr) {
-            if (super->descriptor != nullptr &&
-                std::strcmp(super->descriptor, "Ljava/lang/Enum;") == 0) {
-                is_enum = true;
-                break;
-            }
-            super = super->superclass;
-        }
+        // Only classes directly extending java.lang.Enum are enum declarations;
+        // anonymous enum-constant subclasses must return false.
+        const bool is_enum = klass != nullptr && klass->superclass != nullptr &&
+                             klass->superclass->descriptor != nullptr &&
+                             std::strcmp(klass->superclass->descriptor, "Ljava/lang/Enum;") == 0;
         *result = DexValue::Int(is_enum ? 1 : 0);
         return true;
     }
@@ -736,7 +844,8 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
         return true;
     }
     if (std::strcmp(name, "newInstance") == 0) {
-        if (klass == nullptr || klass->IsInterface() || klass->IsAbstract()) {
+        if (klass == nullptr || klass->IsInterface() || klass->IsAbstract() ||
+            klass->is_primitive || klass->is_array) {
             interp->ThrowException("Ljava/lang/InstantiationException;", klass ? klass->PrettyName() : "null");
             return true;
         }
@@ -746,15 +855,23 @@ bool Invoke_java_lang_Class(Interpreter* interp, const char* name, const DexValu
             return true;
         }
         if (!interp->EnsureInitialized(klass)) return true;
-        DexObject* new_obj = linker->AllocObject(klass);
+        DexMethod* ctor = klass->FindDirectMethod("<init>", "()V");
+        if (ctor == nullptr) {
+            interp->ThrowException("Ljava/lang/InstantiationException;",
+                                   klass->PrettyName() + " has no zero argument constructor");
+            return true;
+        }
+        GcHandleScope handles;
+        DexObject* new_obj = handles.Hold(linker->AllocObject(klass));
         if (new_obj == nullptr) {
             interp->ThrowException("Ljava/lang/OutOfMemoryError;", "AllocObject failed");
             return true;
         }
-        DexMethod* ctor = klass->FindDirectMethod("<init>", "()V");
-        if (ctor != nullptr) {
-            DexValue ctor_arg = DexValue::Ref(new_obj);
-            interp->Execute(ctor, &ctor_arg, 1);
+        DexValue ctor_arg = DexValue::Ref(new_obj);
+        interp->Execute(ctor, &ctor_arg, 1);
+        if (interp->HasPendingException()) {
+            result->l = nullptr;
+            return true;
         }
         result->l = new_obj;
         return true;

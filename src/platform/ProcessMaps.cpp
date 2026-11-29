@@ -24,7 +24,7 @@ struct NativeMapping {
     std::string permissions, device, inode, path;
 };
 
-void append_mapping(std::string& output, const NativeMapping& region,
+void append_mapping(std::vector<NativeMapping>& output, const NativeMapping& region,
                     const std::vector<GuestMappedSegment>& guests) {
     std::vector<std::uintptr_t> boundaries{region.start, region.end};
     for (const auto& guest : guests) {
@@ -37,29 +37,61 @@ void append_mapping(std::string& output, const NativeMapping& region,
     for (std::size_t i = 1; i < boundaries.size(); ++i) {
         const auto start = boundaries[i - 1], end = boundaries[i];
         auto offset = region.offset + start - region.start;
+        std::string permissions = region.permissions;
+        std::string device = region.device;
+        std::string inode = region.inode;
         std::string path = region.path;
         for (const auto& guest : guests) {
             if (start >= guest.start && start < guest.end && !guest.path.empty()) {
                 offset = guest.offset + start - guest.start;
+                if (permissions.size() == 4) permissions[3] = 'p';
+                device = "00:00";
+                inode = "0";
                 path = guest.path;
                 break;
             }
         }
+        // Coalesce contiguous same-permission regions to match Linux /proc/self/maps VMA layout.
+        if (!output.empty()) {
+            auto& prev = output.back();
+            const std::uint64_t prevSpan = static_cast<std::uint64_t>(prev.end - prev.start);
+            const bool contiguousOffset =
+                (offset >= prev.offset && (offset - prev.offset) == prevSpan) ||
+                (prev.path.empty() && path.empty() && prev.offset == 0 && offset == 0);
+            if (prev.end == start && prev.permissions == permissions &&
+                prev.device == device && prev.inode == inode &&
+                prev.path == path && contiguousOffset) {
+                prev.end = end;
+                continue;
+            }
+        }
+        output.push_back({start, end, offset, std::move(permissions), std::move(device),
+                          std::move(inode), std::move(path)});
+    }
+}
+
+std::string format_mappings(const std::vector<NativeMapping>& entries) {
+    std::string output;
+    output.reserve(entries.size() * 96);
+    for (const auto& entry : entries) {
         char prefix[160];
         std::snprintf(prefix, sizeof(prefix), "%llx-%llx %s %08llx %s %s",
-            static_cast<unsigned long long>(start), static_cast<unsigned long long>(end),
-            region.permissions.c_str(), static_cast<unsigned long long>(offset),
-            region.device.c_str(), region.inode.c_str());
+            static_cast<unsigned long long>(entry.start),
+            static_cast<unsigned long long>(entry.end),
+            entry.permissions.c_str(),
+            static_cast<unsigned long long>(entry.offset),
+            entry.device.c_str(), entry.inode.c_str());
         output += prefix;
-        if (!path.empty()) output += " " + path;
+        if (!entry.path.empty()) output += " " + entry.path;
         output += '\n';
     }
+    return output;
 }
 }
 
 std::string build_process_maps() {
     const auto guests = snapshot_guest_mappings();
-    std::string output;
+    std::vector<NativeMapping> entries;
 #if defined(__APPLE__)
     mach_vm_address_t cursor = 0;
     for (;;) {
@@ -79,7 +111,7 @@ std::string build_process_maps() {
         if (info.protection & VM_PROT_WRITE) permissions[1] = 'w';
         if (info.protection & VM_PROT_EXECUTE) permissions[2] = 'x';
         if (info.shared) permissions[3] = 's';
-        append_mapping(output, {address, address + size, info.offset, permissions, "00:00", "0", {}}, guests);
+        append_mapping(entries, {address, address + size, info.offset, permissions, "00:00", "0", {}}, guests);
         cursor = address + size;
     }
 #else
@@ -95,10 +127,10 @@ std::string build_process_maps() {
         region.end = std::stoull(addresses.substr(dash + 1), nullptr, 16);
         region.offset = std::stoull(offset, nullptr, 16);
         std::getline(fields >> std::ws, region.path);
-        append_mapping(output, region, guests);
+        append_mapping(entries, region, guests);
     }
 #endif
-    return output;
+    return format_mappings(entries);
 }
 
 bool refresh_process_maps_file(const std::string& path) {

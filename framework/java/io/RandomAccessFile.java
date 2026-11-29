@@ -486,6 +486,7 @@ public class RandomAccessFile implements DataOutput, DataInput, Closeable {
         }
 
         public void close() throws IOException {
+            super.close();
             RandomAccessFile.this.close();
         }
     }

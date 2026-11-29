@@ -197,6 +197,10 @@ void* resolve_bionic_symbol(const char* name, bool allowDummy) {
                     resolved = resolve_from_list(input2, count, fnName.c_str());
                 }
                 if (!resolved) {
+                    const SymbolEntry* opensl2 = get_opensl_symbols(&count);
+                    resolved = resolve_from_list(opensl2, count, fnName.c_str());
+                }
+                if (!resolved) {
                     const SymbolEntry* audio2 = get_audio_symbols(&count);
                     resolved = resolve_from_list(audio2, count, fnName.c_str());
                 }

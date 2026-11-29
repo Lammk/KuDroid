@@ -1,12 +1,23 @@
 FILE* vfs_freopen(const char* path, const char* mode, FILE* stream) {
     const void* const caller = __builtin_return_address(0);
     const std::string mapped = VFSPathRemapper::getInstance().remap(path);
+    if (stream != nullptr) {
+        if (t_volbatch.stream == stream) fread_vol_flush();
+        g_freadEpoch.fetch_add(1, std::memory_order_relaxed);
+        untrack_apk_stream(stream);
+        {
+            std::lock_guard<std::mutex> vlock(g_freadVolMtx);
+            g_freadPaths.erase(stream);
+        }
+    }
     FILE* result = std::freopen(mapped.c_str(), mode, stream);
     // Keep the volume map truthful: freopen reuses the FILE* address for a
     // different path, and stale attribution is worse than none.
     if (result != nullptr) {
-        std::lock_guard<std::mutex> vlock(g_freadVolMtx);
-        g_freadPaths[result] = mapped;
+        {
+            std::lock_guard<std::mutex> vlock(g_freadVolMtx);
+            g_freadPaths[result] = mapped;
+        }
         if (path != nullptr) {
             const size_t len = std::strlen(path);
             if (len >= 8 && std::strcmp(path + len - 8, "base.apk") == 0) {
@@ -247,6 +258,27 @@ struct dirent* vfs_readdir(DIR* directory) {
 #else
     return host_entry;
 #endif
+}
+int vfs_readdir_r(DIR* directory, void* entry, void** result) {
+    if (!directory || !entry || !result) return EINVAL;
+    *result = nullptr;
+    errno = 0;
+    struct dirent* host_entry = ::readdir(directory);
+    if (!host_entry) return errno;
+    auto* out = static_cast<bionic_dirent_layout*>(entry);
+    std::memset(out, 0, sizeof(*out));
+#if defined(__APPLE__)
+    out->d_ino = static_cast<uint64_t>(host_entry->d_fileno);
+    out->d_off = static_cast<int64_t>(host_entry->d_seekoff);
+#else
+    out->d_ino = static_cast<uint64_t>(host_entry->d_ino);
+    out->d_off = static_cast<int64_t>(host_entry->d_off);
+#endif
+    out->d_reclen = static_cast<uint16_t>(sizeof(bionic_dirent_layout));
+    out->d_type = static_cast<uint8_t>(host_entry->d_type);
+    std::strncpy(out->d_name, host_entry->d_name, sizeof(out->d_name) - 1);
+    *result = entry;
+    return 0;
 }
 int vfs_closedir(DIR* directory) {
     const int rc = ::closedir(directory);

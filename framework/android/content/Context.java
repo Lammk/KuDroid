@@ -54,6 +54,8 @@ public abstract class Context {
 
     public static final String ACTIVITY_SERVICE = "activity";
     public static final String ACCESSIBILITY_SERVICE = "accessibility";
+    public static final String AUTOFILL_MANAGER_SERVICE = "autofill";
+    public static final String CAPTIONING_SERVICE = "captioning";
     public static final String ACCOUNT_SERVICE = "account";
     public static final String APP_OPS_SERVICE = "appops";
     public static final String BLUETOOTH_SERVICE = "bluetooth";
@@ -71,6 +73,7 @@ public abstract class Context {
     public static final String UI_MODE_SERVICE = "uimode";
     public static final String STORAGE_SERVICE = "storage";
     public static final String USER_SERVICE = "user";
+    public static final String USB_SERVICE = "usb";
 
     public abstract AssetManager getAssets();
     public abstract Resources getResources();
@@ -302,7 +305,7 @@ public abstract class Context {
         if (name.equals(CONNECTIVITY_SERVICE)) return new android.net.ConnectivityManager();
         if (name.equals(WIFI_SERVICE)) return new android.net.wifi.WifiManager();
         if (name.equals(TELEPHONY_SERVICE)) return new android.telephony.TelephonyManager();
-        if (name.equals(CLIPBOARD_SERVICE)) return new ClipboardManager();
+        if (name.equals(CLIPBOARD_SERVICE)) return ClipboardManagerHolder.get();
         if (name.equals(NOTIFICATION_SERVICE)) return new android.app.NotificationManager();
         if (name.equals(ALARM_SERVICE)) return new android.app.AlarmManager();
         if (name.equals(POWER_SERVICE)) return new android.os.PowerManager();
@@ -313,6 +316,9 @@ public abstract class Context {
         if (name.equals(ACCESSIBILITY_SERVICE)) {
             return android.view.accessibility.AccessibilityManager.getInstance(this);
         }
+        if (name.equals(AUTOFILL_MANAGER_SERVICE)) return AutofillManagerHolder.get();
+        if (name.equals(CAPTIONING_SERVICE)) return new android.view.accessibility.CaptioningManager();
+        if (name.equals(MEDIA_SESSION_SERVICE)) return new android.media.session.MediaSessionManager();
         if (name.equals(ACCOUNT_SERVICE)) return android.accounts.AccountManager.get(this);
         if (name.equals(APP_OPS_SERVICE)) return new android.app.AppOpsManager();
         if (name.equals(BLUETOOTH_SERVICE)) return new android.bluetooth.BluetoothManager();
@@ -336,6 +342,7 @@ public abstract class Context {
         if (name.equals(UI_MODE_SERVICE)) return new android.app.UiModeManager();
         if (name.equals(STORAGE_SERVICE)) return new android.os.storage.StorageManager();
         if (name.equals(USER_SERVICE)) return android.os.UserManager.get(this);
+        if (name.equals(USB_SERVICE)) return new android.hardware.usb.UsbManager();
 
         reportUnknownService(name);
         return null;
@@ -343,60 +350,60 @@ public abstract class Context {
 
     /**
      * The manager object for a manager CLASS, or null when there is none.
-     * Delegates to the String overload so both stay in step.
+     * Resolves the service name without instantiating unrelated services.
      */
     public Object getSystemService(Class<?> serviceClass) {
         if (serviceClass == null) return null;
-
-        // Ordered so the commonly-requested managers are found first. Each candidate is
-        // asked of the String overload above, which is the single source of truth for
-        // what this Context can actually provide.
-        final String[] candidates = {
-            WINDOW_SERVICE, LAYOUT_INFLATER_SERVICE, INPUT_METHOD_SERVICE, SENSOR_SERVICE,
-            AUDIO_SERVICE, VIBRATOR_SERVICE, VIBRATOR_MANAGER_SERVICE, CONNECTIVITY_SERVICE,
-            WIFI_SERVICE, TELEPHONY_SERVICE, TELEPHONY_SUBSCRIPTION_SERVICE,
-            CLIPBOARD_SERVICE, NOTIFICATION_SERVICE, ALARM_SERVICE, POWER_SERVICE,
-            KEYGUARD_SERVICE, ACTIVITY_SERVICE, ACCESSIBILITY_SERVICE, ACCOUNT_SERVICE,
-            APP_OPS_SERVICE, BLUETOOTH_SERVICE, DISPLAY_SERVICE, FINGERPRINT_SERVICE,
-            INPUT_SERVICE, JOB_SCHEDULER_SERVICE, LOCATION_SERVICE, SHORTCUT_SERVICE,
-            GRAMMATICAL_INFLECTION_SERVICE, MEDIA_ROUTER_SERVICE, UI_MODE_SERVICE, STORAGE_SERVICE, USER_SERVICE,
-        };
-
-        for (int i = 0; i < candidates.length; ++i) {
-            final Object service = getSystemService(candidates[i]);
-            // isInstance rather than a name comparison, so a subclass answers for its
-            // interface — WindowManagerImpl is what WINDOW_SERVICE returns and
-            // WindowManager.class is what an app asks for.
+        final String name = getSystemServiceName(serviceClass);
+        if (name != null) {
+            final Object service = getSystemService(name);
             if (service != null && serviceClass.isInstance(service)) return service;
         }
-
         reportUnknownServiceClass(serviceClass);
         return null;
     }
 
     /**
-     * The service name for a manager class, as Android's getSystemServiceName does.
-     *
-     * Derived from the same candidate walk as the Class overload, for the same reason:
-     * one source of truth. Returns null for a class this Context has no manager for,
-     * which is what the platform does.
+     * The service name for a manager class, matching getSystemService(String) without
+     * allocating candidate manager instances.
      */
     public String getSystemServiceName(Class<?> serviceClass) {
-        if (serviceClass == null) return null;
-        final String[] candidates = {
-            WINDOW_SERVICE, LAYOUT_INFLATER_SERVICE, INPUT_METHOD_SERVICE, SENSOR_SERVICE,
-            AUDIO_SERVICE, VIBRATOR_SERVICE, VIBRATOR_MANAGER_SERVICE, CONNECTIVITY_SERVICE,
-            WIFI_SERVICE, TELEPHONY_SERVICE, TELEPHONY_SUBSCRIPTION_SERVICE,
-            CLIPBOARD_SERVICE, NOTIFICATION_SERVICE, ALARM_SERVICE, POWER_SERVICE,
-            KEYGUARD_SERVICE, ACTIVITY_SERVICE, ACCESSIBILITY_SERVICE, ACCOUNT_SERVICE,
-            APP_OPS_SERVICE, BLUETOOTH_SERVICE, DISPLAY_SERVICE, FINGERPRINT_SERVICE,
-            INPUT_SERVICE, JOB_SCHEDULER_SERVICE, LOCATION_SERVICE, SHORTCUT_SERVICE,
-            GRAMMATICAL_INFLECTION_SERVICE, MEDIA_ROUTER_SERVICE, UI_MODE_SERVICE, STORAGE_SERVICE, USER_SERVICE,
-        };
-        for (int i = 0; i < candidates.length; ++i) {
-            final Object service = getSystemService(candidates[i]);
-            if (service != null && serviceClass.isInstance(service)) return candidates[i];
-        }
+        if (serviceClass == null || serviceClass == Object.class) return null;
+        if (serviceClass.isAssignableFrom(android.view.WindowManagerImpl.class)) return WINDOW_SERVICE;
+        if (serviceClass.isAssignableFrom(android.view.LayoutInflater.class)) return LAYOUT_INFLATER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.view.inputmethod.InputMethodManager.class)) return INPUT_METHOD_SERVICE;
+        if (serviceClass.isAssignableFrom(SystemSensorManager.class)) return SENSOR_SERVICE;
+        if (serviceClass.isAssignableFrom(android.media.AudioManager.class)) return AUDIO_SERVICE;
+        if (serviceClass.isAssignableFrom(SystemVibrator.class)) return VIBRATOR_SERVICE;
+        if (serviceClass.isAssignableFrom(android.net.ConnectivityManager.class)) return CONNECTIVITY_SERVICE;
+        if (serviceClass.isAssignableFrom(android.net.wifi.WifiManager.class)) return WIFI_SERVICE;
+        if (serviceClass.isAssignableFrom(android.telephony.TelephonyManager.class)) return TELEPHONY_SERVICE;
+        if (serviceClass.isAssignableFrom(android.telephony.SubscriptionManager.class)) return TELEPHONY_SUBSCRIPTION_SERVICE;
+        if (serviceClass.isAssignableFrom(ClipboardManager.class)) return CLIPBOARD_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.NotificationManager.class)) return NOTIFICATION_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.AlarmManager.class)) return ALARM_SERVICE;
+        if (serviceClass.isAssignableFrom(android.os.PowerManager.class)) return POWER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.KeyguardManager.class)) return KEYGUARD_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.ActivityManager.class)) return ACTIVITY_SERVICE;
+        if (serviceClass.isAssignableFrom(android.view.accessibility.AccessibilityManager.class)) return ACCESSIBILITY_SERVICE;
+        if (serviceClass.isAssignableFrom(android.view.autofill.AutofillManager.class)) return AUTOFILL_MANAGER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.view.accessibility.CaptioningManager.class)) return CAPTIONING_SERVICE;
+        if (serviceClass.isAssignableFrom(android.media.session.MediaSessionManager.class)) return MEDIA_SESSION_SERVICE;
+        if (serviceClass.isAssignableFrom(android.accounts.AccountManager.class)) return ACCOUNT_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.AppOpsManager.class)) return APP_OPS_SERVICE;
+        if (serviceClass.isAssignableFrom(android.bluetooth.BluetoothManager.class)) return BLUETOOTH_SERVICE;
+        if (serviceClass.isAssignableFrom(android.hardware.display.DisplayManager.class)) return DISPLAY_SERVICE;
+        if (serviceClass.isAssignableFrom(android.hardware.fingerprint.FingerprintManager.class)) return FINGERPRINT_SERVICE;
+        if (serviceClass.isAssignableFrom(android.hardware.input.InputManager.class)) return INPUT_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.job.JobScheduler.class)) return JOB_SCHEDULER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.location.LocationManager.class)) return LOCATION_SERVICE;
+        if (serviceClass.isAssignableFrom(android.content.pm.ShortcutManager.class)) return SHORTCUT_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.GrammaticalInflectionManager.class)) return GRAMMATICAL_INFLECTION_SERVICE;
+        if (serviceClass.isAssignableFrom(android.media.MediaRouter.class)) return MEDIA_ROUTER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.app.UiModeManager.class)) return UI_MODE_SERVICE;
+        if (serviceClass.isAssignableFrom(android.os.storage.StorageManager.class)) return STORAGE_SERVICE;
+        if (serviceClass.isAssignableFrom(android.os.UserManager.class)) return USER_SERVICE;
+        if (serviceClass.isAssignableFrom(android.hardware.usb.UsbManager.class)) return USB_SERVICE;
         return null;
     }
 
@@ -466,6 +473,30 @@ public abstract class Context {
         static synchronized android.media.MediaRouter get() {
             if (sInstance == null) {
                 sInstance = new android.media.MediaRouter();
+            }
+            return sInstance;
+        }
+    }
+
+    /** One ClipboardManager per process so clip data persists across lookups. */
+    private static final class ClipboardManagerHolder {
+        private static ClipboardManager sInstance;
+
+        static synchronized ClipboardManager get() {
+            if (sInstance == null) {
+                sInstance = new ClipboardManager();
+            }
+            return sInstance;
+        }
+    }
+
+    /** One AutofillManager per process so callbacks stay attached across lookups. */
+    private static final class AutofillManagerHolder {
+        private static android.view.autofill.AutofillManager sInstance;
+
+        static synchronized android.view.autofill.AutofillManager get() {
+            if (sInstance == null) {
+                sInstance = new android.view.autofill.AutofillManager();
             }
             return sInstance;
         }

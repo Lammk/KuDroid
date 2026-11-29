@@ -36,6 +36,15 @@ extern "C" void kudroid_register_guest_phdrs(void* base, const void* phdrs,
 extern "C" int kudroid_iterate_guest_phdrs(
     int (*callback)(void* info, std::size_t size, void* data), void* data);
 
+/// Register a guest module's mapped dynamic symbol/string tables for dladdr.
+/// `imageBase` is the mapped ELF header address (`base + min_vaddr`); tables stay image-owned.
+extern "C" void kudroid_register_guest_dynsym(void* base, void* imageBase,
+                                              const void* symtab, std::size_t symcount,
+                                              const char* strtab, std::size_t strsz);
+
+/// Resolve a guest address into a Dl_info-compatible struct. Returns 1 if matched, 0 otherwise.
+extern "C" int kudroid_dladdr_guest_module(const void* addr, void* dlInfoOut, int nonBlocking);
+
 class LibraryManager;
 
 struct GuestMappedSegment {

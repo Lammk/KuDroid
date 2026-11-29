@@ -11,6 +11,7 @@
 #include "kudroid/kuart/DexObject.h"
 #include "kudroid/kuart/DexValue.h"
 #include "kudroid/kuart/LibCore.h"
+#include "kudroid/kuart/VmLock.h"
 
 namespace kudroid {
 namespace kuart {
@@ -85,7 +86,15 @@ bool Invoke_libcore_io_KuZlib(Interpreter* /*interp*/, const char* name, const D
         z->avail_in = static_cast<uInt>(inLen);
         z->next_out = out->Data() + outOff;
         z->avail_out = static_cast<uInt>(outLen);
-        const int rc = Is("inflate") ? inflate(z, Z_NO_FLUSH) : deflate(z, args[7].i);
+        const bool is_inflate = Is("inflate");
+        const int flush = args[7].i;
+        int rc;
+        if (inLen >= 4096 || outLen >= 4096) {
+            VmLockRelease unlocked;
+            rc = is_inflate ? inflate(z, Z_NO_FLUSH) : deflate(z, flush);
+        } else {
+            rc = is_inflate ? inflate(z, Z_NO_FLUSH) : deflate(z, flush);
+        }
         counts->Set<int32_t>(0, inLen - static_cast<int>(z->avail_in));
         counts->Set<int32_t>(1, outLen - static_cast<int>(z->avail_out));
         *result = DexValue::Int(Status(rc));

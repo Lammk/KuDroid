@@ -50,6 +50,10 @@ public final class Byte extends Number implements Comparable<Byte> {
         return value;
     }
 
+    public static int hashCode(byte value) {
+        return value;
+    }
+
     public boolean equals(Object other) {
         return (other instanceof Byte) && ((Byte) other).value == value;
     }
@@ -68,6 +72,14 @@ public final class Byte extends Number implements Comparable<Byte> {
 
     public static int compare(byte a, byte b) {
         return a - b;
+    }
+
+    public static int toUnsignedInt(byte x) {
+        return x & 0xff;
+    }
+
+    public static long toUnsignedLong(byte x) {
+        return x & 0xffL;
     }
 
     public static byte parseByte(String s) {

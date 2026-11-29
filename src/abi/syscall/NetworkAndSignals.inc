@@ -85,7 +85,13 @@ extern "C" int bionic_getifaddrs(GuestIfaddrs** out) {
             continue;
         }
         g->g_name = h->ifa_name ? ::strdup(h->ifa_name) : nullptr;
+#if defined(__APPLE__)
+        unsigned int gflags = h->ifa_flags & 0x3DFu;
+        if (h->ifa_flags & 0x8000u) gflags |= 0x1000u; // Darwin IFF_MULTICAST -> Linux IFF_MULTICAST
+        g->g_flags = gflags;
+#else
         g->g_flags = h->ifa_flags;
+#endif
         g->g_addr = addr;
         g->g_netmask = translate_sockaddr(
             reinterpret_cast<unsigned char*>(h->ifa_netmask));
@@ -221,15 +227,15 @@ extern "C" int bionic_pipe2(int pipefd[2], int flags) {
 #endif
 }
 
-// clock_nanosleep: macOS has only relative nanosleep; use it for both clocks.
+// clock_nanosleep: returns 0 or positive error number per POSIX (never -1).
 extern "C" int bionic_clock_nanosleep(int clock_id, int flags, const struct timespec* req,
                                        struct timespec* rem) {
-    if (!req) { errno = EFAULT; return -1; }
+    if (!req) return EFAULT;
     struct timespec r = *req;
     if (flags & 1) { // TIMER_ABSTIME
         struct timespec now;
         // Absolute deadlines run on the caller's clock, not always REALTIME.
-        if (bionic_clock_gettime(clock_id, &now) != 0) return errno;
+        if (bionic_clock_gettime(clock_id, &now) != 0) return errno != 0 ? errno : EINVAL;
         r.tv_sec -= now.tv_sec;
         r.tv_nsec -= now.tv_nsec;
         if (r.tv_nsec < 0) { r.tv_sec -= 1; r.tv_nsec += 1000000000; }
@@ -238,7 +244,8 @@ extern "C" int bionic_clock_nanosleep(int clock_id, int flags, const struct time
 #ifdef __linux__
     return ::clock_nanosleep(static_cast<clockid_t>(clock_id), 0, &r, rem);
 #else
-    return ::nanosleep(&r, rem);
+    if (::nanosleep(&r, rem) == 0) return 0;
+    return errno != 0 ? errno : EINVAL;
 #endif
 }
 
@@ -372,8 +379,12 @@ extern "C" int bionic_sigprocmask(int how, const void* set, void* oldset) {
 }
 
 extern "C" int bionic_pthread_sigmask(int how, const void* set, void* oldset) {
-    return kudroid::guest_sigprocmask(how, static_cast<const uint64_t*>(set),
-                                      static_cast<uint64_t*>(oldset));
+    errno = 0;
+    if (kudroid::guest_sigprocmask(how, static_cast<const uint64_t*>(set),
+                                   static_cast<uint64_t*>(oldset)) == 0) {
+        return 0;
+    }
+    return errno != 0 ? errno : EINVAL;
 }
 
 extern "C" int bionic_sigsuspend(const void* mask) {
@@ -381,7 +392,11 @@ extern "C" int bionic_sigsuspend(const void* mask) {
 }
 
 extern "C" int bionic_sigwait(const void* set, int* sig) {
-    return kudroid::guest_sigwait(static_cast<const uint64_t*>(set), sig);
+    errno = 0;
+    if (kudroid::guest_sigwait(static_cast<const uint64_t*>(set), sig) == 0) {
+        return 0;
+    }
+    return errno != 0 ? errno : EINVAL;
 }
 
 // signal(): sigaction with BSD flags, recorded through the same registry so a guest that

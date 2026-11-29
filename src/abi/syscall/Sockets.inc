@@ -136,6 +136,31 @@ extern "C" int bionic_setsockopt(int fd, int level, int name, const void* value,
 
         return 0;
     }
+    // Translate Linux {int64_t, int64_t} timeval for SO_RCVTIMEO / SO_SNDTIMEO.
+    if (level == 1 && (name == 20 || name == 21) && value != nullptr && len >= 16) {
+        int64_t gtv[2] = {0, 0};
+        std::memcpy(gtv, value, sizeof(gtv));
+        if (gtv[1] < 0 || gtv[1] >= 1000000) {
+            errno = EDOM;
+            return net_result(-1);
+        }
+        struct timeval tv{};
+        tv.tv_sec = static_cast<time_t>(gtv[0]);
+        tv.tv_usec = static_cast<suseconds_t>(gtv[1]);
+        return net_result(::setsockopt(fd, hostLevel, hostName, &tv, sizeof(tv)));
+    }
+    // Darwin expects u_char (1 byte) for IP_MULTICAST_TTL / IP_MULTICAST_LOOP; Linux accepts int.
+    if (level == 0 && (name == 33 || name == 34) && value != nullptr && len == sizeof(int)) {
+        int v = 0;
+        std::memcpy(&v, value, sizeof(v));
+        if (name == 33 && (v < 0 || v > 255)) {
+            errno = EINVAL;
+            return net_result(-1);
+        }
+        const unsigned char uc = (name == 34) ? static_cast<unsigned char>(v != 0 ? 1 : 0)
+                                              : static_cast<unsigned char>(v);
+        return net_result(::setsockopt(fd, hostLevel, hostName, &uc, sizeof(uc)));
+    }
     return net_result(::setsockopt(fd, hostLevel, hostName, value, len));
 #else
     return ::setsockopt(fd, level, name, value, len);
@@ -148,6 +173,30 @@ extern "C" int bionic_getsockopt(int fd, int level, int name, void* value, sockl
     if (!kudroid::SocketOptionToHost(level, name, &hostLevel, &hostName)) {
         errno = ENOPROTOOPT;
         return net_result(-1);
+    }
+    if (level == 1 && (name == 20 || name == 21) && value != nullptr && len != nullptr &&
+        *len >= 16) {
+        struct timeval tv{};
+        socklen_t tvLen = sizeof(tv);
+        const int rc = ::getsockopt(fd, hostLevel, hostName, &tv, &tvLen);
+        if (rc == 0) {
+            int64_t gtv[2] = {static_cast<int64_t>(tv.tv_sec), static_cast<int64_t>(tv.tv_usec)};
+            std::memcpy(value, gtv, sizeof(gtv));
+            *len = sizeof(gtv);
+        }
+        return net_result(rc);
+    }
+    if (level == 0 && (name == 33 || name == 34) && value != nullptr && len != nullptr &&
+        *len >= sizeof(int)) {
+        unsigned char uc = 0;
+        socklen_t ulen = sizeof(uc);
+        const int rc = ::getsockopt(fd, hostLevel, hostName, &uc, &ulen);
+        if (rc == 0) {
+            int v = static_cast<int>(uc);
+            std::memcpy(value, &v, sizeof(v));
+            *len = sizeof(v);
+        }
+        return net_result(rc);
     }
     const int rc = ::getsockopt(fd, hostLevel, hostName, value, len);
     // SO_ERROR reports a pending errno, which the guest compares against Linux's numbers.

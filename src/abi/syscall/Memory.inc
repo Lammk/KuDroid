@@ -95,6 +95,104 @@ static bool host_range_query(uintptr_t start, size_t length, bool* out_mapped, i
 
 
 #endif
+
+// Tracks standalone mappings with sub-page lengths or sub-page file offsets so full
+// munmap calls release all host pages without clobbering shared pages on partial unmaps.
+struct StandaloneMapping {
+    uintptr_t ret_addr = 0;
+    size_t req_len = 0;
+    uintptr_t host_base = 0;
+    size_t host_len = 0;
+};
+
+constexpr size_t kMaxStandaloneMappings = 1024;
+StandaloneMapping g_standaloneMappings[kMaxStandaloneMappings];
+size_t g_standaloneMappingUsed = 0;
+std::atomic<size_t> g_standaloneMappingCount{0};
+std::atomic_flag g_standaloneMappingLock = ATOMIC_FLAG_INIT;
+
+class StandaloneMapGuard {
+public:
+    explicit StandaloneMapGuard(bool nonBlocking) {
+        if (nonBlocking) {
+            locked_ = !g_standaloneMappingLock.test_and_set(std::memory_order_acquire);
+        } else {
+            while (g_standaloneMappingLock.test_and_set(std::memory_order_acquire)) {}
+            locked_ = true;
+        }
+    }
+    ~StandaloneMapGuard() {
+        if (locked_) g_standaloneMappingLock.clear(std::memory_order_release);
+    }
+    bool owns() const { return locked_; }
+private:
+    bool locked_ = false;
+};
+
+void record_standalone_mapping(void* retAddr, size_t reqLen, void* hostBase, size_t hostLen) {
+    if (!retAddr || !hostBase || reqLen == 0 || hostLen == 0) return;
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(retAddr);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(hostBase);
+    StandaloneMapGuard guard(kudroid::guest_async_handler_active());
+    if (!guard.owns()) return;
+    for (size_t i = 0; i < g_standaloneMappingUsed; ) {
+        const auto& e = g_standaloneMappings[i];
+        const bool overlaps = (base < e.host_base + e.host_len) && (e.host_base < base + hostLen);
+        if (overlaps) {
+            g_standaloneMappings[i] = g_standaloneMappings[--g_standaloneMappingUsed];
+        } else {
+            ++i;
+        }
+    }
+    if (g_standaloneMappingUsed < kMaxStandaloneMappings) {
+        g_standaloneMappings[g_standaloneMappingUsed++] = {ret, reqLen, base, hostLen};
+    }
+    g_standaloneMappingCount.store(g_standaloneMappingUsed, std::memory_order_release);
+}
+
+void forget_standalone_mapping_overlap(uintptr_t start, size_t len) {
+    if (len == 0 || g_standaloneMappingCount.load(std::memory_order_acquire) == 0) return;
+    const uintptr_t end = start > UINTPTR_MAX - len ? UINTPTR_MAX : start + len;
+    StandaloneMapGuard guard(kudroid::guest_async_handler_active());
+    if (!guard.owns()) return;
+    for (size_t i = 0; i < g_standaloneMappingUsed; ) {
+        const auto& e = g_standaloneMappings[i];
+        const bool overlaps = (start < e.host_base + e.host_len) && (e.host_base < end);
+        if (overlaps) {
+            g_standaloneMappings[i] = g_standaloneMappings[--g_standaloneMappingUsed];
+        } else {
+            ++i;
+        }
+    }
+    g_standaloneMappingCount.store(g_standaloneMappingUsed, std::memory_order_release);
+}
+
+bool consume_standalone_mapping(uintptr_t addr, size_t len, uintptr_t* outBase, size_t* outLen) {
+    if (len == 0 || g_standaloneMappingCount.load(std::memory_order_acquire) == 0) return false;
+    const uintptr_t end = addr > UINTPTR_MAX - len ? UINTPTR_MAX : addr + len;
+    StandaloneMapGuard guard(kudroid::guest_async_handler_active());
+    if (!guard.owns()) return false;
+    bool matched = false;
+    for (size_t i = 0; i < g_standaloneMappingUsed; ) {
+        const auto& e = g_standaloneMappings[i];
+        const uintptr_t eEnd = e.host_base + e.host_len;
+        const bool overlaps = (addr < eEnd) && (e.host_base < end);
+        if (!overlaps) {
+            ++i;
+            continue;
+        }
+        const size_t delta = static_cast<size_t>(e.ret_addr - e.host_base);
+        if (!matched && addr == e.ret_addr && len >= e.req_len &&
+            len <= e.host_len - delta) {
+            *outBase = e.host_base;
+            *outLen = e.host_len;
+            matched = true;
+        }
+        g_standaloneMappings[i] = g_standaloneMappings[--g_standaloneMappingUsed];
+    }
+    g_standaloneMappingCount.store(g_standaloneMappingUsed, std::memory_order_release);
+    return matched;
+}
 }  // namespace
 
 extern "C" int bionic_mprotect(void *addr, size_t len, int prot);
@@ -238,6 +336,10 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
                 mapped && current == PROT_NONE && (maximum & VM_PROT_ALL) == VM_PROT_ALL) {
                 if (!quiet) std::fprintf(stderr, "[KuDroidMmap] executable reservation source=mach\n");
                 log_mmap_result(p_vm, length, prot, flags, fd, offset, addr);
+                if ((orig_len & page_mask) != 0) {
+                    record_standalone_mapping(p_vm, orig_len, p_vm,
+                                              (orig_len + page_mask) & ~page_mask);
+                }
                 return p_vm;
             }
             mach_vm_deallocate(mach_task_self(), vm_addr, length);
@@ -254,6 +356,10 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
                 current == PROT_NONE && (maximum & VM_PROT_ALL) == VM_PROT_ALL) {
                 if (!quiet) std::fprintf(stderr, "[KuDroidMmap] executable reservation source=map-jit\n");
                 log_mmap_result(p, length, prot, flags, fd, offset, addr);
+                if ((orig_len & page_mask) != 0) {
+                    record_standalone_mapping(p, orig_len, p,
+                                              (orig_len + page_mask) & ~page_mask);
+                }
                 return p;
             }
             ::munmap(p, length);
@@ -307,6 +413,7 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
             if (bionic_mprotect(orig_addr, orig_len, PROT_READ | PROT_WRITE) != 0) return MAP_FAILED;
             std::memset(orig_addr, 0, orig_len);
             if (bionic_mprotect(orig_addr, orig_len, prot) != 0) return MAP_FAILED;
+            forget_standalone_mapping_overlap(aligned_start, aligned_len);
             log_mmap_result(orig_addr, orig_len, prot, flags, fd, offset, orig_addr);
             return const_cast<void*>(orig_addr);
         }
@@ -371,7 +478,17 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
                                      (static_cast<uint64_t>(aligned) + length) / (1024ull * 1024ull)));
                 }
             }
-            return static_cast<char*>(p) + delta;
+            void* ret_ptr = static_cast<char*>(p) + delta;
+            if ((darwin_flags & MAP_FIXED) || fixed_noreplace) {
+                const size_t total = static_cast<size_t>(delta) + orig_len;
+                const size_t host_len = (total + page_mask) & ~page_mask;
+                forget_standalone_mapping_overlap(reinterpret_cast<uintptr_t>(p), host_len);
+            } else if (static_cast<size_t>(delta) <= SIZE_MAX - orig_len &&
+                       static_cast<size_t>(delta) + orig_len <= SIZE_MAX - page_mask) {
+                const size_t host_len = (static_cast<size_t>(delta) + orig_len + page_mask) & ~page_mask;
+                record_standalone_mapping(ret_ptr, orig_len, p, host_len);
+            }
+            return ret_ptr;
         }
     }
     if (darwin_fd >= 0 && offset == 0 && length > 0) {
@@ -392,13 +509,47 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
                              length, errno);
             }
         }
+        if (p != MAP_FAILED) {
+            const size_t host_len = (length + page_mask) & ~page_mask;
+            if ((darwin_flags & MAP_FIXED) || fixed_noreplace) {
+                forget_standalone_mapping_overlap(reinterpret_cast<uintptr_t>(p), host_len);
+            } else if ((orig_len & page_mask) != 0) {
+                record_standalone_mapping(p, orig_len, p, host_len);
+            }
+        }
         if (p != MAP_FAILED && (darwin_flags & MAP_FIXED) && orig_addr != nullptr) {
             return const_cast<void*>(orig_addr);
         }
         return p;
     }
     {
-        void* p = ::mmap(addr, length, prot, darwin_flags, darwin_fd, offset);
+        const bool eligible = !quiet && darwin_fd < 0 && prot == PROT_NONE &&
+            (clean_flags & LINUX_MAP_ANONYMOUS) && (darwin_flags & MAP_PRIVATE) &&
+            !(darwin_flags & MAP_FIXED) && !fixed_noreplace;
+        bool report = false;
+        const auto recovery = kudroid::mapWithCacheRelief(
+            [&] { return ::mmap(addr, length, prot, darwin_flags, darwin_fd, offset); },
+            [&] {
+                if (kudroid::guest_async_handler_active()) return size_t(0);
+                static std::atomic<unsigned> reports{0};
+                report = reports.fetch_add(1, std::memory_order_relaxed) < 2;
+                if (report) kudroid_log_virtual_memory_state("reservation-before-cache-relief");
+                if (kudroid::guest_async_handler_active()) {
+                    report = false;
+                    return size_t(0);
+                }
+                return ::malloc_zone_pressure_relief(nullptr, 0);
+            }, [&] { return eligible && !kudroid::guest_async_handler_active(); });
+        void* p = recovery.address;
+        if (recovery.retried && report && !kudroid::guest_async_handler_active()) {
+            const int resultError = errno;
+            std::fprintf(stderr,
+                         "[KuDroidMmap] reservation retry len=%zu released=%zu result=%p errno=%d caller=%p\n",
+                         length, recovery.releasedBytes, p, p == MAP_FAILED ? resultError : 0,
+                         __builtin_return_address(0));
+            kudroid_log_virtual_memory_state("reservation-after-cache-relief");
+            errno = resultError;
+        }
         p = validate_noreplace(p);
         // Log failed memory commits.
 
@@ -414,14 +565,40 @@ extern "C" void* bionic_mmap(void *addr, size_t length, int prot, int flags, int
             }
         }
 #endif
+        if (p != MAP_FAILED) {
+            const size_t host_len = (length + page_mask) & ~page_mask;
+            if ((darwin_flags & MAP_FIXED) || fixed_noreplace) {
+                forget_standalone_mapping_overlap(reinterpret_cast<uintptr_t>(p), host_len);
+            } else if ((orig_len & page_mask) != 0) {
+                record_standalone_mapping(p, orig_len, p, host_len);
+            }
+        }
         if (p != MAP_FAILED && (darwin_flags & MAP_FIXED) && orig_addr != nullptr) {
             return const_cast<void*>(orig_addr);
         }
         return p;
     }
 #else
+    const long host_page = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t page_mask = (host_page > 0 ? static_cast<uintptr_t>(host_page) : 4096u) - 1;
+    const bool is_fixed = (flags & MAP_FIXED) != 0
+#ifdef MAP_FIXED_NOREPLACE
+        || (flags & MAP_FIXED_NOREPLACE) != 0
+#endif
+        ;
     void* p = ::mmap(addr, length, prot, flags, fd, offset);
     log_mmap_result(p, length, prot, flags, fd, offset, addr);
+    if (p != MAP_FAILED && length > 0 && length <= SIZE_MAX - page_mask) {
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t a_start = u & ~page_mask;
+        const uintptr_t a_end = (u + length + page_mask) & ~page_mask;
+        const size_t host_len = static_cast<size_t>(a_end - a_start);
+        if (is_fixed) {
+            forget_standalone_mapping_overlap(a_start, host_len);
+        } else if ((length & page_mask) != 0) {
+            record_standalone_mapping(p, length, p, host_len);
+        }
+    }
     return p;
 #endif
 }
@@ -602,6 +779,15 @@ extern "C" int bionic_munmap(void *addr, size_t len) {
         return 0;
     }
 #endif
+    uintptr_t standalone_base = 0;
+    size_t standalone_len = 0;
+    if (consume_standalone_mapping(reinterpret_cast<uintptr_t>(addr), len,
+                                   &standalone_base, &standalone_len)) {
+        if (::munmap(reinterpret_cast<void*>(standalone_base), standalone_len) == 0) {
+            kudroid::GuestElfWritableAliases().RemoveOverlapping(standalone_base, standalone_len);
+        }
+        return 0;
+    }
     // Only whole host pages are returned. The partial pages at either end hold whatever
     // the guest placed beside this range; unmapping them, or hinting that their contents
     // are reclaimable, would zero or fault live neighbouring data.

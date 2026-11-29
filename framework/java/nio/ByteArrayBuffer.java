@@ -9,8 +9,15 @@ class ByteArrayBuffer extends ByteBuffer {
         super(0, array.length, array, 0);
         if (offset < 0 || length < 0 || offset > array.length - length)
             throw new IndexOutOfBoundsException();
-        position(offset);
         limit(offset + length);
+        position(offset);
+        this.isReadOnly = isReadOnly;
+    }
+
+    ByteArrayBuffer(byte[] array, int arrayOffset, int capacity, int pos, int lim, boolean isReadOnly) {
+        super(0, capacity, array, arrayOffset);
+        limit(lim);
+        position(pos);
         this.isReadOnly = isReadOnly;
     }
 
@@ -19,6 +26,39 @@ class ByteArrayBuffer extends ByteBuffer {
 
     @Override
     public boolean isDirect() { return false; }
+
+    @Override
+    public ByteBuffer slice() {
+        int rem = remaining();
+        return new ByteArrayBuffer(hb, offset + position(), rem, 0, rem, isReadOnly);
+    }
+
+    @Override
+    public ByteBuffer duplicate() {
+        ByteArrayBuffer copy = new ByteArrayBuffer(hb, offset, capacity(), position(), limit(), isReadOnly);
+        copy.mark = mark;
+        return copy;
+    }
+
+    @Override
+    public ByteBuffer asReadOnlyBuffer() {
+        ByteArrayBuffer copy = new ByteArrayBuffer(hb, offset, capacity(), position(), limit(), true);
+        copy.mark = mark;
+        return copy;
+    }
+
+    @Override
+    public ByteBuffer compact() {
+        if (isReadOnly) throw new ReadOnlyBufferException();
+        int rem = remaining();
+        if (rem > 0 && position() > 0) {
+            System.arraycopy(hb, offset + position(), hb, offset, rem);
+        }
+        position(rem);
+        limit(capacity());
+        mark = -1;
+        return this;
+    }
 
     @Override
     public byte get() {

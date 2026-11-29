@@ -542,6 +542,8 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
     }
 
     public android.view.View getCurrentFocus() {
+        final android.view.View overlayFocus = android.view.WindowOverlayHost.findFocus();
+        if (overlayFocus != null) return overlayFocus;
         final android.view.View root = getContentView();
         return root != null ? findFocusIn(root) : null;
     }
@@ -603,10 +605,13 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
 
     public void setTitle(CharSequence title) {
         mTitle = title != null ? title : "";
+        if (mWindow != null) {
+            mWindow.setTitle(mTitle);
+        }
     }
 
     public void setTitle(int titleId) {
-        mTitle = "";
+        setTitle(getText(titleId));
     }
 
     /** The inflater for this Activity's context. */
@@ -818,11 +823,15 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
         if (event != null && event.getAction() == android.view.MotionEvent.ACTION_DOWN) {
             onUserInteraction();
         }
-        android.view.Window win = getWindow();
-        if (win != null && win.superDispatchTouchEvent(event)) {
+        if (android.view.WindowOverlayHost.dispatchTouchEvent(event)) {
             return true;
         }
-        if (getContentView() != null && getContentView().dispatchTouchEvent(event)) {
+        android.view.Window win = getWindow();
+        if (win != null) {
+            if (win.superDispatchTouchEvent(event)) {
+                return true;
+            }
+        } else if (getContentView() != null && getContentView().dispatchTouchEvent(event)) {
             return true;
         }
         return onTouchEvent(event);
@@ -856,12 +865,53 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
     public void setVolumeControlStream(int streamType) {
     }
 
+    public void setProgressBarVisibility(boolean visible) {
+    }
+
+    public void setProgressBarIndeterminateVisibility(boolean visible) {
+    }
+
+    public void setProgressBarIndeterminate(boolean indeterminate) {
+    }
+
+    public void setProgress(int progress) {
+    }
+
+    public void setSecondaryProgress(int secondaryProgress) {
+    }
+
+    boolean isTranslucentOrFloating() {
+        try {
+            android.content.res.Resources.Theme theme = getTheme();
+            if (theme == null) return false;
+            android.util.TypedValue tv = new android.util.TypedValue();
+            if (theme.resolveAttribute(com.android.internal.R.attr.windowIsTranslucent, tv, true)
+                    && tv.type == android.util.TypedValue.TYPE_INT_BOOLEAN && tv.data != 0) {
+                return true;
+            }
+            if (theme.resolveAttribute(com.android.internal.R.attr.windowIsFloating, tv, true)
+                    && tv.type == android.util.TypedValue.TYPE_INT_BOOLEAN && tv.data != 0) {
+                return true;
+            }
+            if (theme.resolveAttribute(com.android.internal.R.attr.windowNoDisplay, tv, true)
+                    && tv.type == android.util.TypedValue.TYPE_INT_BOOLEAN && tv.data != 0) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    boolean usesHardwareSurface() {
+        android.view.Window win = mWindow;
+        if (win != null && win.hasSurfaceCallbacks()) return true;
+        return containsSurfaceView(win != null ? win.getDecorView() : getContentView());
+    }
+
     private static boolean containsSurfaceView(android.view.View view) {
-        if (view == null) return false;
+        if (view == null || view.getVisibility() == android.view.View.GONE) return false;
         if (view instanceof android.view.SurfaceView) return true;
         final String name = view.getClass().getName();
-        if (name.contains("Unity") || name.contains("Surface") || name.contains("Texture") ||
-            name.contains("GL") || name.contains("Metal")) {
+        if (name.startsWith("com.unity3d.")) {
             return true;
         }
         if (view instanceof android.view.ViewGroup) {
@@ -982,6 +1032,10 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
             window.beginDrawFrame();
             decor.getViewTreeObserver().dispatchOnDraw();
             decor.draw(canvas);
+            if (android.view.WindowOverlayHost.hasVisibleOverlays()) {
+                android.view.WindowOverlayHost.measureAndLayout(width, height);
+                android.view.WindowOverlayHost.drawOverlays(canvas, width, height);
+            }
             final long drawn = System.nanoTime();
             canvas.flush();
             nativeReportFrameTimings(queueDelay, laidOut - start, drawn - laidOut, System.nanoTime() - drawn);
@@ -1012,7 +1066,16 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
         }
         final android.os.Looper mainLooper = android.os.Looper.getMainLooper();
         if (mainLooper == null) return;
+        final Runnable renderTask = new Runnable() {
+            @Override
+            public void run() {
+                synchronized (Activity.this) { mRenderPending = false; }
+                if (!mResumed) return;
+                if (!containsSurfaceView(getContentView())) renderViewHierarchy();
+            }
+        };
         final android.os.Handler handler;
+        final boolean onUiThread;
         synchronized (this) {
             if (mRenderPending) return;
             if (mUiHandler == null || mUiHandler.getLooper() != mainLooper) {
@@ -1020,17 +1083,16 @@ public class Activity extends ContextThemeWrapper implements android.view.Window
                 mUiThread = mainLooper.getThread();
             }
             mRenderPending = true;
-            mQueuedFrameAtNanos = System.nanoTime() + 16000000L;
+            mQueuedFrameAtNanos = System.nanoTime();
             handler = mUiHandler;
+            onUiThread = (Thread.currentThread() == mUiThread);
         }
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                synchronized (Activity.this) { mRenderPending = false; }
-                if (!mResumed) return;
-                if (!containsSurfaceView(getContentView())) renderViewHierarchy();
-            }
-        }, 16);
+        if (onUiThread && android.graphics.Canvas.isSurfaceReady()) {
+            android.view.Choreographer.getInstance().postCallback(
+                    android.view.Choreographer.CALLBACK_TRAVERSAL, renderTask, this);
+        } else {
+            handler.post(renderTask);
+        }
     }
 
     /**

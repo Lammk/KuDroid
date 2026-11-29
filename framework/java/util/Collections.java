@@ -88,6 +88,21 @@ public final class Collections {
         }
     }
 
+    public static void shuffle(List<?> list) {
+        shuffle(list, new Random());
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public static void shuffle(List<?> list, Random rnd) {
+        if (list == null) throw new NullPointerException("list == null");
+        if (rnd == null) throw new NullPointerException("rnd == null");
+        int size = list.size();
+        List l = list;
+        for (int i = size; i > 1; i--) {
+            swap(l, i - 1, rnd.nextInt(i));
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static <T> List<T> emptyList() {
         return (List<T>) EMPTY_LIST;

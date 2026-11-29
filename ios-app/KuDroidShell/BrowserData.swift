@@ -61,9 +61,10 @@ struct BrowserCookieFile {
             var origin = URLComponents()
             origin.scheme = cookie.isSecure ? "https" : "http"
             origin.host = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
-            origin.path = cookie.path
+            let normalizedPath = cookie.path.isEmpty ? "/" : (cookie.path.hasPrefix("/") ? cookie.path : "/" + cookie.path)
+            origin.path = normalizedPath
             guard let address = origin.string else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
-            var header = "\(cookie.name)=\(cookie.value); Path=\(cookie.path)"
+            var header = "\(cookie.name)=\(cookie.value); Path=\(normalizedPath)"
             if cookie.domain.hasPrefix(".") { header += "; Domain=\(cookie.domain)" }
             if cookie.isSecure { header += "; Secure" }
             if cookie.isHTTPOnly { header += "; HttpOnly" }

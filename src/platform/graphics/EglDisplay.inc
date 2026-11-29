@@ -71,6 +71,10 @@ extern "C" void kudroid_gpu_warmup_egl(void) {
     }
     gpuLog("warmup: backend=%s eglInitialize -> true (major=%d minor=%d)",
            kudroid::egl_backend_name(), major, minor);
+#if defined(KUDROID_GLES_USE_VULKAN) && KUDROID_GLES_USE_VULKAN
+    const std::string features = kudroid::probe_vulkan_features(dpy);
+    KLOG(kInfo, "KuDroidGPU", "Vulkan backend features: %s", features.c_str());
+#endif
 
     // EGL 1.4 constants — standard values, use raw because shim does not include egl.h.
     #define W_EGL_SURFACE_TYPE 0x3033
@@ -104,6 +108,9 @@ extern "C" void kudroid_gpu_warmup_egl(void) {
     EGLContext context = create_context(dpy, config, (EGLContext)0, contextAttribs);
     if (!context) {
         gpuLog("warmup: eglCreateContext -> NULL");
+#if defined(KUDROID_GLES_USE_VULKAN) && KUDROID_GLES_USE_VULKAN
+        if (probeError.getError) gpuLog("warmup: context creation error=0x%x", probeError.getError());
+#endif
         destroy_surface(dpy, surface);
         return;
     }
@@ -118,8 +125,6 @@ extern "C" void kudroid_gpu_warmup_egl(void) {
     gl_clear(0x4000 /* GL_COLOR_BUFFER_BIT */);
     gpuLog("warmup: glClear OK");
 #if defined(KUDROID_GLES_USE_VULKAN) && KUDROID_GLES_USE_VULKAN
-    const std::string features = kudroid::probe_vulkan_features(dpy);
-    KLOG(kInfo, "KuDroidGPU", "Vulkan backend features: %s", features.c_str());
     const std::string probe = kudroid::probe_gles31();
     KLOG(kInfo, "KuDroidGPU", "GLES backend probe: %s", probe.c_str());
 #endif

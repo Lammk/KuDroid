@@ -387,22 +387,18 @@ public class ViewGroup extends View implements ViewParent {
      */
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int maxWidth = 0;
-        int maxHeight = 0;
+        int maxWidth = getSuggestedMinimumWidth();
+        int maxHeight = getSuggestedMinimumHeight();
         for (int i = 0; i < mChildCount; i++) {
             View child = mChildren[i];
             if (child == null || child.getVisibility() == GONE) continue;
-            child.measure(widthMeasureSpec, heightMeasureSpec);
-            maxWidth = Math.max(maxWidth, child.getMeasuredWidth());
-            maxHeight = Math.max(maxHeight, child.getMeasuredHeight());
+            measureChild(child, widthMeasureSpec, heightMeasureSpec);
+            maxWidth = Math.max(maxWidth, child.getMeasuredWidth() + mPaddingLeft + mPaddingRight);
+            maxHeight = Math.max(maxHeight, child.getMeasuredHeight() + mPaddingTop + mPaddingBottom);
         }
-        if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-            maxWidth = Math.max(maxWidth, MeasureSpec.getSize(widthMeasureSpec));
-        }
-        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-            maxHeight = Math.max(maxHeight, MeasureSpec.getSize(heightMeasureSpec));
-        }
-        setMeasuredDimension(maxWidth, maxHeight);
+        setMeasuredDimension(
+                resolveSizeAndState(maxWidth, widthMeasureSpec, 0),
+                resolveSizeAndState(maxHeight, heightMeasureSpec, 0));
     }
 
     /**
@@ -488,14 +484,22 @@ public class ViewGroup extends View implements ViewParent {
     }
 
     private boolean dispatchToChild(View child, MotionEvent event) {
+        final float offsetX = mScrollX - child.getLeft();
+        final float offsetY = mScrollY - child.getTop();
+        if (child.hasIdentityMatrix() || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            event.offsetLocation(offsetX, offsetY);
+            try {
+                return child.dispatchTouchEvent(event);
+            } finally {
+                event.offsetLocation(-offsetX, -offsetY);
+            }
+        }
         MotionEvent local = MotionEvent.obtain(event);
         try {
-            local.offsetLocation(mScrollX - child.getLeft(), mScrollY - child.getTop());
-            if (!child.hasIdentityMatrix() && event.getActionMasked() != MotionEvent.ACTION_CANCEL) {
-                android.graphics.Matrix inverse = new android.graphics.Matrix();
-                if (!child.getMatrix().invert(inverse)) return false;
-                local.transform(inverse);
-            }
+            local.offsetLocation(offsetX, offsetY);
+            android.graphics.Matrix inverse = new android.graphics.Matrix();
+            if (!child.getMatrix().invert(inverse)) return false;
+            local.transform(inverse);
             return child.dispatchTouchEvent(local);
         } finally {
             local.recycle();
@@ -665,6 +669,11 @@ public class ViewGroup extends View implements ViewParent {
                             com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginTop, 0), 0);
                     bottomMargin = Math.max(a.getDimensionPixelSize(
                             com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginBottom, 0), 0);
+                    if (isMarginRelative()) {
+                        if (mStartMargin == Integer.MIN_VALUE && left >= 0) mStartMargin = left;
+                        if (mEndMargin == Integer.MIN_VALUE && right >= 0) mEndMargin = right;
+                        resolveLayoutDirection(LAYOUT_DIRECTION_LTR);
+                    }
                 }
             } finally {
                 a.recycle();
@@ -701,12 +710,18 @@ public class ViewGroup extends View implements ViewParent {
             bottomMargin = bottom;
         }
 
-        public void setMarginStart(int start) { mStartMargin = start; }
+        public void setMarginStart(int start) {
+            mStartMargin = start;
+            resolveLayoutDirection(mMarginDirection);
+        }
         public int getMarginStart() {
             return mStartMargin != Integer.MIN_VALUE ? mStartMargin
                     : (mMarginDirection == LAYOUT_DIRECTION_RTL ? rightMargin : leftMargin);
         }
-        public void setMarginEnd(int end) { mEndMargin = end; }
+        public void setMarginEnd(int end) {
+            mEndMargin = end;
+            resolveLayoutDirection(mMarginDirection);
+        }
         public int getMarginEnd() {
             return mEndMargin != Integer.MIN_VALUE ? mEndMargin
                     : (mMarginDirection == LAYOUT_DIRECTION_RTL ? leftMargin : rightMargin);

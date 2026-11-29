@@ -60,6 +60,14 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
         }
         mWindow = new Window(mContext);
         mWindow.setCallback(this);
+        WindowManager.LayoutParams attrs = mWindow.getAttributes();
+        if (attrs != null) {
+            attrs.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+            attrs.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            attrs.gravity = android.view.Gravity.CENTER;
+            attrs.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+            attrs.dimAmount = 0.5f;
+        }
         final Looper looper = Looper.getMainLooper();
         mListenersHandler = looper != null ? new Handler(looper) : null;
     }
@@ -112,7 +120,10 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
 
     public void show() {
         if (mShowing) {
-            if (mDecor != null) mDecor.setVisibility(View.VISIBLE);
+            if (mDecor != null) {
+                mDecor.setVisibility(View.VISIBLE);
+                android.view.WindowOverlayHost.requestHostRender();
+            }
             return;
         }
         mCanceled = false;
@@ -121,12 +132,65 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
         }
         onStart();
         mDecor = mWindow.getDecorView();
+        if (mDecor != null) {
+            if (mDecor.getBackground() == null) {
+                android.graphics.drawable.GradientDrawable card =
+                        new android.graphics.drawable.GradientDrawable();
+                boolean night = (mContext.getResources().getConfiguration().uiMode
+                        & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+                card.setColor(night ? 0xFF2C2C2E : 0xFFFFFFFF);
+                float dp = mContext.getResources().getDisplayMetrics().density;
+                if (dp <= 0f) dp = 1f;
+                card.setCornerRadius(12f * dp);
+                mDecor.setBackground(card);
+            }
+            float dp = mContext.getResources().getDisplayMetrics().density;
+            if (dp <= 0f) dp = 1f;
+            if (mDecor.getMinimumWidth() <= 0) {
+                int screenW = mContext.getResources().getDisplayMetrics().widthPixels;
+                int minW = Math.round(280f * dp);
+                if (screenW > 0) minW = Math.min(minW, Math.max(0, screenW - Math.round(48f * dp)));
+                mDecor.setMinimumWidth(minW);
+            }
+            mDecor.setVisibility(View.VISIBLE);
+            WindowManager.LayoutParams lp = mWindow.getAttributes();
+            android.view.WindowOverlayHost.addOverlay(
+                    mDecor,
+                    lp,
+                    new android.view.WindowOverlayHost.OnOutsideTouchListener() {
+                        @Override
+                        public boolean onOutsideTouch() {
+                            boolean closeOutside = mCanceledOnTouchOutsideSet
+                                    ? mCanceledOnTouchOutside : mCancelable;
+                            if (mCancelable && closeOutside) {
+                                cancel();
+                                return true;
+                            }
+                            return false;
+                        }
+                    },
+                    new android.view.WindowOverlayHost.OnBackPressListener() {
+                        @Override
+                        public boolean onBackPress() {
+                            if (mCancelable) {
+                                onBackPressed();
+                                return true;
+                            }
+                            return true;
+                        }
+                    });
+        }
         mShowing = true;
+        onAttachedToWindow();
         sendShowMessage();
     }
 
     public void hide() {
-        if (mDecor != null) mDecor.setVisibility(View.GONE);
+        if (mDecor != null) {
+            mDecor.setVisibility(View.GONE);
+            android.view.WindowOverlayHost.requestHostRender();
+        }
     }
 
     public void dismiss() {
@@ -135,7 +199,11 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
         try {
             onStop();
         } finally {
-            if (mDecor != null) mDecor.setVisibility(View.VISIBLE);
+            if (mDecor != null) {
+                android.view.WindowOverlayHost.removeOverlay(mDecor);
+                mDecor.setVisibility(View.VISIBLE);
+            }
+            onDetachedFromWindow();
             sendDismissMessage();
         }
     }

@@ -158,6 +158,12 @@ public abstract class PackageManager {
         return java.util.Collections.emptyList();
     }
 
+    // No content-provider intent filters are registered in the package database.
+    public List<ResolveInfo> queryIntentContentProviders(Intent intent, int flags) {
+        if (intent == null) throw new NullPointerException("intent == null");
+        return java.util.Collections.emptyList();
+    }
+
     public ResolveInfo resolveService(Intent intent, int flags) {
         List<ResolveInfo> services = queryIntentServices(intent, flags);
         return services.isEmpty() ? null : services.get(0);

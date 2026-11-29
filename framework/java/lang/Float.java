@@ -65,6 +65,10 @@ public final class Float extends Number implements Comparable<Float> {
         return floatToIntBits(value);
     }
 
+    public static int hashCode(float value) {
+        return floatToIntBits(value);
+    }
+
     public boolean equals(Object other) {
         return (other instanceof Float)
                 && floatToIntBits(((Float) other).value) == floatToIntBits(value);

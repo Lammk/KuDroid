@@ -55,6 +55,10 @@ struct ResourceStyleConfig {
 };
 bool resource_get_style(uint32_t id, const ResourceStyleConfig& config,
                         std::map<uint32_t, ResourceScalar>* attributes);
+bool resource_get_array(uint32_t id, const ResourceStyleConfig& config,
+                        std::vector<ResourceScalar>* items);
+bool resource_get_plural(uint32_t id, int quantity, const ResourceStyleConfig& config,
+                         std::string* value);
 bool resource_get_value(uint32_t id, const std::string& locale, bool resolve,
                         ResourceScalar* value);
 bool resource_get_value(uint32_t id, const ResourceStyleConfig& config, bool resolve,

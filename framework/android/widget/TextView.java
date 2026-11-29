@@ -143,6 +143,7 @@ public class TextView extends View {
 
     /** The text changed: the size may have too. */
     private void textChanged() {
+        mLaidWidth = -2;
         requestLayout();
         refresh();
     }
@@ -536,6 +537,7 @@ public class TextView extends View {
             new android.graphics.drawable.Drawable[4];
 
     // Cached line breaks for (text, hint-ness, width, size).
+    private CharSequence mLaidTextRef;
     private String mLaidText;
     private int mLaidWidth = -2;
     private float mLaidSize;
@@ -546,6 +548,122 @@ public class TextView extends View {
     private int[] mLineStart = new int[0];
     private int[] mLineEnd = new int[0];
     private String[] mLineText = new String[0];
+    private boolean[] mLineEllipsized = new boolean[0];
+
+    /** Returns the active Spanned when replacement spans should be applied to mText. */
+    private android.text.Spanned activeSpanned() {
+        if (!isShowingHint() && !isPasswordInput() && !mAllCaps
+                && mText instanceof android.text.Spanned) {
+            return (android.text.Spanned) mText;
+        }
+        return null;
+    }
+
+    /** Collects non-empty ReplacementSpans in [start, end), sorted by start offset. */
+    private static android.text.style.ReplacementSpan[] sortedReplacementSpans(
+            android.text.Spanned spanned, int start, int end, int[] outStarts, int[] outEnds) {
+        final android.text.style.ReplacementSpan[] raw =
+                spanned.getSpans(start, end, android.text.style.ReplacementSpan.class);
+        if (raw == null || raw.length == 0) return null;
+        final android.text.style.ReplacementSpan[] sorted =
+                new android.text.style.ReplacementSpan[raw.length];
+        int count = 0;
+        for (int i = 0; i < raw.length; i++) {
+            final android.text.style.ReplacementSpan sp = raw[i];
+            if (sp == null) continue;
+            final int s = Math.max(start, spanned.getSpanStart(sp));
+            final int e = Math.min(end, spanned.getSpanEnd(sp));
+            if (s >= e) continue;
+            int j = count++;
+            while (j > 0 && outStarts[j - 1] > s) {
+                sorted[j] = sorted[j - 1];
+                outStarts[j] = outStarts[j - 1];
+                outEnds[j] = outEnds[j - 1];
+                j--;
+            }
+            sorted[j] = sp;
+            outStarts[j] = s;
+            outEnds[j] = e;
+        }
+        if (count == 0) return null;
+        if (count == sorted.length) return sorted;
+        final android.text.style.ReplacementSpan[] trimmed =
+                new android.text.style.ReplacementSpan[count];
+        System.arraycopy(sorted, 0, trimmed, 0, count);
+        return trimmed;
+    }
+
+    /** Measures [start, end) of |source|, honouring any ReplacementSpan on |spanned|. */
+    private static float measureRange(String source, android.text.Spanned spanned,
+            int start, int end, Paint paint) {
+        if (start >= end) return 0f;
+        if (spanned == null || end > spanned.length()) {
+            return paint.measureText(source.substring(start, end));
+        }
+        final android.text.style.ReplacementSpan[] raw =
+                spanned.getSpans(start, end, android.text.style.ReplacementSpan.class);
+        if (raw == null || raw.length == 0) {
+            return paint.measureText(source.substring(start, end));
+        }
+        final int[] starts = new int[raw.length];
+        final int[] ends = new int[raw.length];
+        final android.text.style.ReplacementSpan[] spans =
+                sortedReplacementSpans(spanned, start, end, starts, ends);
+        if (spans == null) {
+            return paint.measureText(source.substring(start, end));
+        }
+        float total = 0f;
+        int pos = start;
+        for (int i = 0; i < spans.length; i++) {
+            final int s = starts[i];
+            final int e = ends[i];
+            if (s < pos) continue;
+            if (s > pos) total += paint.measureText(source.substring(pos, s));
+            total += spans[i].getSize(paint, spanned, s, e, null);
+            pos = e;
+        }
+        if (pos < end) total += paint.measureText(source.substring(pos, end));
+        return total;
+    }
+
+    /** Draws [start, end) of |source|, invoking ReplacementSpan.draw for span ranges. */
+    private static void drawSpannedLine(Canvas canvas, String source, android.text.Spanned spanned,
+            int start, int end, float x, int lineTop, float baseline, int lineBottom, Paint paint) {
+        final android.text.style.ReplacementSpan[] raw =
+                spanned.getSpans(start, end, android.text.style.ReplacementSpan.class);
+        if (raw == null || raw.length == 0) {
+            canvas.drawText(source.substring(start, end), x, baseline, paint);
+            return;
+        }
+        final int[] starts = new int[raw.length];
+        final int[] ends = new int[raw.length];
+        final android.text.style.ReplacementSpan[] spans =
+                sortedReplacementSpans(spanned, start, end, starts, ends);
+        if (spans == null) {
+            canvas.drawText(source.substring(start, end), x, baseline, paint);
+            return;
+        }
+        float cx = x;
+        int pos = start;
+        final int baselineInt = Math.round(baseline);
+        for (int i = 0; i < spans.length; i++) {
+            final int s = starts[i];
+            final int e = ends[i];
+            if (s < pos) continue;
+            if (s > pos) {
+                final String seg = source.substring(pos, s);
+                canvas.drawText(seg, cx, baseline, paint);
+                cx += paint.measureText(seg);
+            }
+            final int spanW = spans[i].getSize(paint, spanned, s, e, null);
+            spans[i].draw(canvas, spanned, s, e, cx, lineTop, baselineInt, lineBottom, paint);
+            cx += spanW;
+            pos = e;
+        }
+        if (pos < end) {
+            canvas.drawText(source.substring(pos, end), cx, baseline, paint);
+        }
+    }
 
     private float lineHeight() {
         return (mTextSize * (FONT_ASCENT + FONT_DESCENT)) * mSpacingMult + mSpacingAdd;
@@ -575,10 +693,11 @@ public class TextView extends View {
     /** Break the source into lines no wider than |width| (<= 0 means unlimited). */
     private void layoutLines(int width) {
         final String source = layoutSource();
-        if (source.equals(mLaidText) && width == mLaidWidth && mTextSize == mLaidSize
-                && maxLineCount() == mLaidMaxLines && wrapsLines() == mLaidWrap
-                && mEllipsize == mLaidEllipsize && mSpacingMult == mLaidSpacingMult
-                && mSpacingAdd == mLaidSpacingAdd) {
+        final android.text.Spanned spanned = activeSpanned();
+        if (mText == mLaidTextRef && source.equals(mLaidText) && width == mLaidWidth
+                && mTextSize == mLaidSize && maxLineCount() == mLaidMaxLines
+                && wrapsLines() == mLaidWrap && mEllipsize == mLaidEllipsize
+                && mSpacingMult == mLaidSpacingMult && mSpacingAdd == mLaidSpacingAdd) {
             return;
         }
         final java.util.ArrayList<int[]> spans = new java.util.ArrayList<int[]>();
@@ -589,7 +708,7 @@ public class TextView extends View {
             if (!wrap) {
                 spans.add(new int[] {paraStart, i});
             } else {
-                wrapParagraph(source, paraStart, i, width, spans);
+                wrapParagraph(source, spanned, paraStart, i, width, spans);
             }
             paraStart = i + 1;
         }
@@ -600,6 +719,7 @@ public class TextView extends View {
         mLineStart = new int[n];
         mLineEnd = new int[n];
         mLineText = new String[n];
+        mLineEllipsized = new boolean[n];
         final int[] starts = new int[n + 1], tops = new int[n + 1], baselines = new int[n];
         final float[] widths = new float[n];
         final int[] ellipsisStarts = mEllipsize > 0 ? new int[n + 1] : null;
@@ -609,10 +729,13 @@ public class TextView extends View {
             mLineStart[i] = span[0];
             mLineEnd[i] = span[1];
             String line = source.substring(span[0], span[1]);
+            float lineW = measureRange(source, spanned, span[0], span[1], mPaint);
             final boolean last = i == n - 1;
             final boolean cut = last && truncated;
-            if (mEllipsize > 0 && width > 0 && (cut || (!wrap && mPaint.measureText(line) > width))) {
+            if (mEllipsize > 0 && width > 0 && (cut || (!wrap && lineW > width))) {
                 line = ellipsizeLine(line, width, cut);
+                lineW = mPaint.measureText(line);
+                mLineEllipsized[i] = true;
                 ellipsisStarts[i] = line.length() - 1;
                 ellipsisCounts[i] = (cut ? source.length() : span[1])
                         - span[0] - ellipsisStarts[i];
@@ -621,12 +744,13 @@ public class TextView extends View {
             starts[i] = span[0];
             tops[i] = Math.round(i * lineHeight());
             baselines[i] = Math.round(i * lineHeight() + mTextSize * FONT_ASCENT);
-            widths[i] = mPaint.measureText(line);
+            widths[i] = lineW;
         }
         starts[n] = source.length();
         tops[n] = Math.round(n * lineHeight());
         mLayout = new TextViewLayout(source, mPaint, Math.max(0, width), mSpacingMult,
                 mSpacingAdd, starts, tops, baselines, widths, ellipsisStarts, ellipsisCounts);
+        mLaidTextRef = mText;
         mLaidText = source;
         mLaidWidth = width;
         mLaidSize = mTextSize;
@@ -654,8 +778,8 @@ public class TextView extends View {
         layoutLines(Math.max(0, w - getCompoundPaddingLeft() - getCompoundPaddingRight()));
     }
 
-    private void wrapParagraph(String source, int start, int end, int width,
-                               java.util.ArrayList<int[]> out) {
+    private void wrapParagraph(String source, android.text.Spanned spanned, int start, int end,
+                               int width, java.util.ArrayList<int[]> out) {
         if (start == end) {
             out.add(new int[] {start, end});
             return;
@@ -667,7 +791,7 @@ public class TextView extends View {
         while (i < end) {
             int wordEnd = i;
             while (wordEnd < end && source.charAt(wordEnd) != ' ') wordEnd++;
-            final float wordWidth = mPaint.measureText(source.substring(i, wordEnd));
+            final float wordWidth = measureRange(source, spanned, i, wordEnd, mPaint);
             final boolean first = i == lineStart;
             if (!first && lineWidth + space + wordWidth > width) {
                 out.add(new int[] {lineStart, i - 1});
@@ -675,18 +799,26 @@ public class TextView extends View {
                 lineWidth = 0f;
             }
             if (wordWidth > width && lineWidth == 0f) {
-                // A word wider than the line is broken between characters.
+                // A word wider than the line is broken between characters or spans.
                 int c = i;
                 float w = 0f;
                 while (c < wordEnd) {
-                    final float cw = mPaint.measureText(source.substring(c, c + 1));
+                    int next = c + 1;
+                    if (spanned != null && c < spanned.length()) {
+                        final android.text.style.ReplacementSpan[] rs = spanned.getSpans(
+                                c, c + 1, android.text.style.ReplacementSpan.class);
+                        if (rs != null && rs.length > 0 && rs[0] != null) {
+                            next = Math.min(wordEnd, Math.max(next, spanned.getSpanEnd(rs[0])));
+                        }
+                    }
+                    final float cw = measureRange(source, spanned, c, next, mPaint);
                     if (w + cw > width && c > lineStart) {
                         out.add(new int[] {lineStart, c});
                         lineStart = c;
                         w = 0f;
                     }
                     w += cw;
-                    c++;
+                    c = next;
                 }
                 lineWidth = w;
             } else {
@@ -757,11 +889,12 @@ public class TextView extends View {
 
         // Widest unwrapped paragraph.
         final String source = layoutSource();
+        final android.text.Spanned spanned = activeSpanned();
         float desired = 0f;
         int paraStart = 0;
         for (int i = 0; i <= source.length(); i++) {
             if (i != source.length() && source.charAt(i) != '\n') continue;
-            if (i > paraStart) desired = Math.max(desired, mPaint.measureText(source.substring(paraStart, i)));
+            if (i > paraStart) desired = Math.max(desired, measureRange(source, spanned, paraStart, i, mPaint));
             paraStart = i + 1;
         }
         if (isEditable()) {
@@ -797,7 +930,8 @@ public class TextView extends View {
 
     @Override
     public int getBaseline() {
-        final int avail = Math.max(0, getHeight() - getCompoundPaddingTop() - getCompoundPaddingBottom());
+        final int height = getHeight() > 0 ? getHeight() : getMeasuredHeight();
+        final int avail = Math.max(0, height - getCompoundPaddingTop() - getCompoundPaddingBottom());
         final float block = lineHeight() * Math.max(1, mLineText.length);
         return getCompoundPaddingTop() + (int) verticalOffset(avail, block) + (int) (mTextSize * FONT_ASCENT);
     }
@@ -905,12 +1039,24 @@ public class TextView extends View {
             final float caretX = mPaint.measureText(text.substring(0, cursor));
             if (caretX > availW - 2) scrollShift = availW - 2 - caretX;
         }
+        final android.text.Spanned spanned = activeSpanned();
         for (int i = 0; i < lines; i++) {
             final String line = mLineText[i];
             if (line.length() == 0) continue;
-            final float x = cpl + horizontalOffset(availW, paint.measureText(line)) + scrollShift;
             final float baseline = top + i * lineHeight + mTextSize * FONT_ASCENT;
-            canvas.drawText(line, x, baseline, paint);
+            final boolean useSpans = spanned != null && !mLineEllipsized[i]
+                    && mLineEnd[i] <= spanned.length();
+            if (useSpans) {
+                final float lineW = measureRange(text, spanned, mLineStart[i], mLineEnd[i], paint);
+                final float x = cpl + horizontalOffset(availW, lineW) + scrollShift;
+                final int lineTop = Math.round(top + i * lineHeight);
+                final int lineBottom = Math.round(top + (i + 1) * lineHeight);
+                drawSpannedLine(canvas, text, spanned, mLineStart[i], mLineEnd[i],
+                        x, lineTop, baseline, lineBottom, paint);
+            } else {
+                final float x = cpl + horizontalOffset(availW, paint.measureText(line)) + scrollShift;
+                canvas.drawText(line, x, baseline, paint);
+            }
         }
 
         if (editing) {

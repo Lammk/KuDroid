@@ -127,6 +127,12 @@ static int translate_linux_open_flags(int flags) {
     if (flags & 0x200) host_flags |= O_TRUNC;
     if (flags & 0x400) host_flags |= O_APPEND;
     if (flags & 0x800) host_flags |= O_NONBLOCK;
+#if defined(O_DIRECTORY)
+    if (flags & 0x4000) host_flags |= O_DIRECTORY;
+#endif
+#if defined(O_NOFOLLOW)
+    if (flags & 0x8000) host_flags |= O_NOFOLLOW;
+#endif
 #if defined(O_CLOEXEC)
     if (flags & 0x80000) host_flags |= O_CLOEXEC;
 #endif

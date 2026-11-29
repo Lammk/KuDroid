@@ -154,6 +154,7 @@ extern "C" void bionic_glAttachShader(unsigned int program, unsigned int shader)
     auto f = (PFN)GL_FUNC_CACHED("glAttachShader");
     if (!f) { EGL_FORWARD_ERR("glAttachShader", ""); return; }
     gpuLog("glAttachShader(prog=%u, shader=%u)", program, shader);
+    es31_shader_attached(program, shader);
     f(program, shader);
 }
 
@@ -171,6 +172,7 @@ extern "C" void bionic_glLinkProgram(unsigned int program) {
 #else
     f(program);
 #endif
+    es31_program_linked(program);
     gpuLog("glLinkProgram(program=%u) submitted", program);
 }
 
@@ -179,6 +181,7 @@ extern "C" void bionic_glGetProgramiv(unsigned int program, unsigned int pname, 
     auto f = (PFN)GL_FUNC_CACHED("glGetProgramiv");
     if (!f) { EGL_FORWARD_ERR("glGetProgramiv", ""); return; }
     f(program, pname, params);
+    es31_filter_program_iv(program, pname, params);
     if (params && pname == 0x8B82 /* GL_LINK_STATUS */ && !*params) {
         log_gl_object_failure(program, true);
     }
@@ -196,8 +199,12 @@ struct MaterialAudit {
 thread_local MaterialAudit materialAudit;
 
 void select_material_audit(unsigned program) {
+    if (g_materialAuditCount.load(std::memory_order_relaxed) >= 96) {
+        if (materialAudit.pending) materialAudit.pending = false;
+        return;
+    }
     materialAudit.pending = false;
-    if (!program || g_materialAuditCount.load(std::memory_order_relaxed) >= 96) return;
+    if (!program) return;
     const unsigned epoch = g_materialAuditEpoch.load(std::memory_order_relaxed);
     if (materialAudit.epoch != epoch) {
         materialAudit.programs.clear();
@@ -290,21 +297,23 @@ extern "C" void bionic_glUseProgram(unsigned int program) {
     static std::mutex traceMutex;
     static std::unordered_map<uintptr_t, unsigned> traceCounts;
     static std::atomic<unsigned> traceCalls{0};
-    const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    bool trace = false;
     if (traceCalls.load(std::memory_order_relaxed) < 128 &&
         traceCalls.fetch_add(1, std::memory_order_relaxed) < 128) {
-        std::lock_guard<std::mutex> lock(traceMutex);
-        auto it = traceCounts.find(caller);
-        if (it != traceCounts.end()) {
-            if (it->second < 4) { ++it->second; trace = true; }
-        } else if (traceCounts.size() < 32) {
-            traceCounts.emplace(caller, 1);
-            trace = true;
+        const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        bool trace = false;
+        {
+            std::lock_guard<std::mutex> lock(traceMutex);
+            auto it = traceCounts.find(caller);
+            if (it != traceCounts.end()) {
+                if (it->second < 4) { ++it->second; trace = true; }
+            } else if (traceCounts.size() < 32) {
+                traceCounts.emplace(caller, 1);
+                trace = true;
+            }
         }
+        if (trace) KLOG(kInfo, "KuDroidGPU", "GL program binding: program=%u caller=%p",
+                        program, reinterpret_cast<void*>(caller));
     }
-    if (trace) KLOG(kInfo, "KuDroidGPU", "GL program binding: program=%u caller=%p",
-                    program, reinterpret_cast<void*>(caller));
     gpuLog("glUseProgram(prog=%u)", program);
     f(program);
     surface_texture::use_program(program);
@@ -371,9 +380,9 @@ extern "C" void bionic_glDrawArrays(unsigned int mode, int first, int count) {
     audit_material_draw();
     gpuLog("glDrawArrays(mode=0x%x first=%d count=%d): calling ANGLE...", mode, first, count);
 #if defined(__APPLE__)
-    void* pool = objc_autoreleasePoolPush();
+    void* pool = tls_autorelease_pool ? nullptr : objc_autoreleasePoolPush();
     f(mode, first, count);
-    objc_autoreleasePoolPop(pool);
+    if (pool) objc_autoreleasePoolPop(pool);
 #else
     f(mode, first, count);
 #endif
@@ -397,6 +406,7 @@ extern "C" void bionic_glGenBuffers(int n, unsigned int* buffers) {
 }
 
 extern "C" void bionic_glBindBuffer(unsigned int target, unsigned int buffer) {
+    if (es31_bind_ssbo(target, buffer)) return;
     typedef void (*PFN)(unsigned int, unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glBindBuffer");
     if (!f) { EGL_FORWARD_ERR("glBindBuffer", ""); return; }
@@ -405,6 +415,7 @@ extern "C" void bionic_glBindBuffer(unsigned int target, unsigned int buffer) {
 
 extern "C" void bionic_glBufferData(unsigned int target, long size, const void* data, unsigned int usage) {
     g_bufferUploads.fetch_add(1, std::memory_order_relaxed);
+    if (es31_ssbo_buffer_data(target, size, data, usage)) return;
     typedef void (*PFN)(unsigned int, long, const void*, unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glBufferData");
     if (!f) { EGL_FORWARD_ERR("glBufferData", ""); return; }
@@ -504,12 +515,14 @@ extern "C" void bionic_glCompressedTexSubImage2D(unsigned int target, int level,
 
 // ── Buffers & Elements ──────────────────────────────────────────────────────
 extern "C" void bionic_glDeleteBuffers(int n, const unsigned int* buffers) {
+    es31_delete_buffers(n, buffers);
     typedef void (*PFN)(int, const unsigned int*);
     auto f = (PFN)GL_FUNC_CACHED("glDeleteBuffers");
     if (f) f(n, buffers);
 }
 extern "C" void bionic_glBufferSubData(unsigned int target, long offset, long size, const void* data) {
     g_bufferUploads.fetch_add(1, std::memory_order_relaxed);
+    if (es31_ssbo_buffer_sub_data(target, offset, size, data)) return;
     typedef void (*PFN)(unsigned int, long, long, const void*);
     auto f = (PFN)GL_FUNC_CACHED("glBufferSubData");
     if (f) {
@@ -531,9 +544,9 @@ extern "C" void bionic_glDrawElements(unsigned int mode, int count, unsigned int
     g_drawCalls.fetch_add(1, std::memory_order_relaxed);
     audit_material_draw();
 #if defined(__APPLE__)
-    void* pool = objc_autoreleasePoolPush();
+    void* pool = tls_autorelease_pool ? nullptr : objc_autoreleasePoolPush();
     f(mode, count, type, indices);
-    objc_autoreleasePoolPop(pool);
+    if (pool) objc_autoreleasePoolPop(pool);
 #else
     f(mode, count, type, indices);
 #endif
@@ -638,7 +651,8 @@ extern "C" int bionic_glGetUniformLocation(unsigned int program, const char* nam
     if (f) {
         const int location = f(program, name);
         if (location >= 0 || !name) return location;
-        return f(program, surface_texture::uniform_name(name).c_str());
+        const std::string extName = surface_texture::uniform_name(name);
+        return extName.empty() ? location : f(program, extName.c_str());
     }
     return -1;
 }
@@ -818,6 +832,7 @@ extern "C" void bionic_glFinish(void) {
 }
 extern "C" void bionic_glGetIntegerv(unsigned int pname, int* params) {
     if (surface_texture::binding(pname, params)) return;
+    if (es31_get_integerv(pname, params)) return;
     typedef void (*PFN)(unsigned int, int*);
     auto f = (PFN)GL_FUNC_CACHED("glGetIntegerv");
     if (f && params && pname == 0x821D /* GL_NUM_EXTENSIONS */) {
@@ -833,6 +848,8 @@ extern "C" void bionic_glGetIntegerv(unsigned int pname, int* params) {
         return;
     }
     if (f) f(pname, params);
+    if (f && params && pname == 0x821C /* GL_MINOR_VERSION */ && es31_compat_enabled() && *params == 0)
+        *params = 1;
     if (f && params && pname == 0x87ff) {
         int count = 0;
         f(0x87fe, &count);
@@ -870,16 +887,16 @@ extern "C" void bionic_glGetActiveUniform(unsigned program, unsigned index, int 
 extern "C" void bionic_glProgramBinary(unsigned program, unsigned format, const void* binary, int length) {
     using Fn = void (*)(unsigned, unsigned, const void*, int);
     surface_texture::program_changed(program);
-    surface_texture::binary_loaded();
     if (auto f = reinterpret_cast<Fn>(GL_FUNC_CACHED("glProgramBinary")))
         f(program, format ^ 0x4b440000u, binary, length);
+    surface_texture::binary_loaded(program);
 }
 extern "C" void bionic_glProgramBinaryOES(unsigned program, unsigned format, const void* binary, int length) {
     using Fn = void (*)(unsigned, unsigned, const void*, int);
     surface_texture::program_changed(program);
-    surface_texture::binary_loaded();
     if (auto f = reinterpret_cast<Fn>(GL_FUNC_CACHED("glProgramBinaryOES")))
         f(program, format ^ 0x4b440000u, binary, length);
+    surface_texture::binary_loaded(program);
 }
 extern "C" void bionic_glGetProgramBinary(unsigned program, int capacity, int* length, unsigned* format, void* binary) {
     using Fn = void (*)(unsigned, int, int*, unsigned*, void*);
@@ -966,17 +983,20 @@ extern "C" void bionic_glReadPixels(int x, int y, int width, int height, unsigne
     if (f) f(x, y, width, height, format, type, pixels);
 }
 extern "C" void bionic_glDeleteShader(unsigned int shader) {
+    es31_shader_deleted(shader);
     typedef void (*PFN)(unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glDeleteShader");
     if (f) f(shader);
 }
 extern "C" void bionic_glDeleteProgram(unsigned int program) {
+    es31_program_deleted(program);
     surface_texture::program_changed(program);
     typedef void (*PFN)(unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glDeleteProgram");
     if (f) f(program);
 }
 extern "C" void bionic_glDetachShader(unsigned int program, unsigned int shader) {
+    es31_shader_detached(program, shader);
     typedef void (*PFN)(unsigned int, unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glDetachShader");
     if (f) f(program, shader);
@@ -1053,13 +1073,17 @@ extern "C" void bionic_glVertexAttribDivisor(unsigned int index, unsigned int di
 
 // ── GLES 3.0: Buffer Mapping ────────────────────────────────────────────────
 extern "C" void* bionic_glMapBufferRange(unsigned int target, long offset, long length, unsigned int access) {
-    typedef void* (*PFN)(unsigned int, long, long, unsigned int);
-    auto f = (PFN)GL_FUNC_CACHED("glMapBufferRange");
-    void* result = f ? f(target, offset, length, access) : nullptr;
+    void* result = nullptr;
+    if (!es31_ssbo_map_buffer_range(target, offset, length, access, &result)) {
+        typedef void* (*PFN)(unsigned int, long, long, unsigned int);
+        auto f = (PFN)GL_FUNC_CACHED("glMapBufferRange");
+        result = f ? f(target, offset, length, access) : nullptr;
+    }
     if (result && (access & 0x0002 /* GL_MAP_WRITE_BIT */))
         g_bufferMapWrites.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<unsigned> calls{0};
-    if (calls.fetch_add(1, std::memory_order_relaxed) < 64)
+    if (calls.load(std::memory_order_relaxed) < 64 &&
+        calls.fetch_add(1, std::memory_order_relaxed) < 64)
         KLOG(kInfo, "KuDroidGPU", "GL buffer map: target=0x%x offset=%ld length=%ld access=0x%x result=%p caller=%p",
              target, offset, length, access, result, __builtin_return_address(0));
     return result;
@@ -1083,12 +1107,15 @@ extern "C" void bionic_glObjectLabel(unsigned identifier, unsigned name, int len
     f(identifier, name, length, label);
 }
 extern "C" unsigned char bionic_glUnmapBuffer(unsigned int target) {
+    unsigned char result = 0;
+    if (es31_ssbo_unmap_buffer(target, &result)) return result;
     typedef unsigned char (*PFN)(unsigned int);
     auto f = (PFN)GL_FUNC_CACHED("glUnmapBuffer");
     if (f) return f(target);
     return 0;
 }
 extern "C" void bionic_glFlushMappedBufferRange(unsigned int target, long offset, long length) {
+    if (es31_ssbo_flush_mapped_range(target, offset, length)) return;
     typedef void (*PFN)(unsigned int, long, long);
     auto f = (PFN)GL_FUNC_CACHED("glFlushMappedBufferRange");
     if (f) f(target, offset, length);

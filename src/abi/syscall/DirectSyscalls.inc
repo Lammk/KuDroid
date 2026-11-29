@@ -62,7 +62,11 @@ extern "C" long bionic_syscall(long number, uintptr_t a1, uintptr_t a2, uintptr_
                     ? kudroid::VFSPathRemapper::getInstance().remap(path)
                     : std::string(path);
             const int host_dirfd = translate_linux_dirfd(dirfd);
-            return ::unlinkat(host_dirfd, remapped.c_str(), static_cast<int>(a3));
+            int host_flags = static_cast<int>(a3);
+#if defined(__APPLE__)
+            host_flags = (static_cast<int>(a3) & 0x200) ? AT_REMOVEDIR : 0;
+#endif
+            return ::unlinkat(host_dirfd, remapped.c_str(), host_flags);
         }
         case 46: // ftruncate
             return ::ftruncate(static_cast<int>(a1), static_cast<off_t>(a2));
@@ -128,8 +132,14 @@ extern "C" long bionic_syscall(long number, uintptr_t a1, uintptr_t a2, uintptr_
                     ? kudroid::VFSPathRemapper::getInstance().remap(path)
                     : std::string(path ? path : "");
             const int host_dirfd = translate_linux_dirfd(dirfd);
+            int host_flags = static_cast<int>(a4);
+#if defined(__APPLE__)
+            host_flags = 0;
+            if (static_cast<int>(a4) & 0x100) host_flags |= AT_SYMLINK_NOFOLLOW;
+            if (static_cast<int>(a4) & 0x200) host_flags |= AT_EACCESS;
+#endif
             return ::faccessat(host_dirfd, remapped.c_str(),
-                               static_cast<int>(a3), static_cast<int>(a4));
+                               static_cast<int>(a3), host_flags);
         }
 
         case 291: // statx: same remap as the symbol path, not raw host

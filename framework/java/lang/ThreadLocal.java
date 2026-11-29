@@ -7,13 +7,15 @@ public class ThreadLocal<T> {
     public T get() {
         Thread t = Thread.currentThread();
         synchronized (values) {
-            if (!values.containsKey(t)) {
-                T initial = initialValue();
-                values.put(t, initial);
-                return initial;
+            if (values.containsKey(t)) {
+                return values.get(t);
             }
-            return values.get(t);
         }
+        T initial = initialValue();
+        synchronized (values) {
+            values.put(t, initial);
+        }
+        return initial;
     }
 
     public void set(T value) {
@@ -30,5 +32,16 @@ public class ThreadLocal<T> {
 
     protected T initialValue() {
         return null;
+    }
+
+    public static <S> ThreadLocal<S> withInitial(
+            final java.util.function.Supplier<? extends S> supplier) {
+        if (supplier == null) throw new NullPointerException("supplier == null");
+        return new ThreadLocal<S>() {
+            @Override
+            protected S initialValue() {
+                return supplier.get();
+            }
+        };
     }
 }

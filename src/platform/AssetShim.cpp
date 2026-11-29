@@ -240,23 +240,21 @@ struct CachedFd {
     int fd;
     dev_t dev;
     ino_t ino;
+    off_t size;
 };
 static std::mutex g_cachedFdMtx;
 static std::unordered_map<std::string, CachedFd> g_cachedFds;
 
-static bool stat_matches(int fd, dev_t dev, ino_t ino) {
-    struct stat st {};
-    return ::fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino;
-}
-
-// Returns a read-only fd for `path`, cached across calls. The fd is owned by the cache
-// and must not be closed or dup'd by callers seeking elsewhere.
-static int cached_readonly_fd(const std::string& path) {
+// Returns a dup'd read-only fd and cached file size for `path` atomically under
+// g_cachedFdMtx so eviction cannot close the cached descriptor before ::dup().
+static int dup_cached_readonly_fd(const std::string& path, off_t* sizeOut = nullptr) {
     std::lock_guard<std::mutex> lock(g_cachedFdMtx);
-    const auto it = g_cachedFds.find(path);
+    auto it = g_cachedFds.find(path);
     if (it != g_cachedFds.end()) {
-        if (stat_matches(it->second.fd, it->second.dev, it->second.ino)) {
-            return it->second.fd;
+        const int dupFd = ::dup(it->second.fd);
+        if (dupFd >= 0) {
+            if (sizeOut) *sizeOut = it->second.size;
+            return dupFd;
         }
         ::close(it->second.fd);
         g_cachedFds.erase(it);
@@ -268,21 +266,36 @@ static int cached_readonly_fd(const std::string& path) {
         ::close(fd);
         return -1;
     }
-    g_cachedFds.emplace(path, CachedFd{fd, st.st_dev, st.st_ino});
-    // Bounded: an ever-growing path set (distinct jar-cache files) would leak
-    // fds. Evict an arbitrary entry past the cap; it re-opens on demand.
+    const int dupFd = ::dup(fd);
+    if (dupFd < 0) {
+        ::close(fd);
+        return -1;
+    }
+    g_cachedFds.emplace(path, CachedFd{fd, st.st_dev, st.st_ino, st.st_size});
+    if (sizeOut) *sizeOut = st.st_size;
+    // Bounded: evict an arbitrary entry past the cap; it re-opens on demand.
     constexpr size_t kMaxCachedFds = 64;
     if (g_cachedFds.size() > kMaxCachedFds) {
-        auto it = g_cachedFds.begin();
-        ::close(it->second.fd);
-        g_cachedFds.erase(it);
+        auto evict = g_cachedFds.begin();
+        if (evict->first == path) ++evict;
+        if (evict != g_cachedFds.end()) {
+            ::close(evict->second.fd);
+            g_cachedFds.erase(evict);
+        }
     }
-    return fd;
+    return dupFd;
 }
 
-// AAsset on a stream: a stdio FILE* whose reads are preads against the cached fd, so a
-// position lives in the stream rather than in the shared file description. Needed because
-// an fd handed out by openFileDescriptor must keep its own offset while the asset reads.
+static ssize_t pread_retry(int fd, void* buf, size_t len, off_t offset) {
+    ssize_t n;
+    do {
+        n = ::pread(fd, buf, len, offset);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+// AAsset on a stream: a stdio FILE* whose reads are preads against the dup'd fd, so a
+// position lives in the stream rather than in the shared file description.
 struct PreadCookie {
     int fd;
     off_t pos;
@@ -297,7 +310,7 @@ static off_t pread_stream_size(int fd) {
 static int pread_readfn(void* cookie, char* buf, int len) {
     auto* s = static_cast<PreadCookie*>(cookie);
     if (len <= 0) return 0;
-    const ssize_t n = ::pread(s->fd, buf, static_cast<size_t>(len), s->pos);
+    const ssize_t n = pread_retry(s->fd, buf, static_cast<size_t>(len), s->pos);
     if (n > 0) s->pos += static_cast<off_t>(n);
     return static_cast<int>(n);
 }
@@ -330,7 +343,7 @@ static int pread_closefn(void* cookie) {
 static ssize_t pread_cookie_read(void* cookie, char* buf, size_t len) {
     auto* s = static_cast<PreadCookie*>(cookie);
     if (len == 0) return 0;
-    const ssize_t n = ::pread(s->fd, buf, len, s->pos);
+    const ssize_t n = pread_retry(s->fd, buf, len, s->pos);
     if (n > 0) s->pos += static_cast<off_t>(n);
     return n;
 }
@@ -362,19 +375,9 @@ static int pread_cookie_close(void* cookie) {
 }
 #endif
 
-// Open `path` as a read-only FILE* backed by pread on the cached fd. *outFd (may be
-// null) receives the underlying fd so getBuffer can still mmap the archive slice —
-// mmap takes an explicit offset and does not disturb the shared file description.
-//
-// The cookie owns a dup() of the cached fd, not the cached number itself: the
-// cache may close-and-replace its fd on a stale check while streams are live,
-// and the bare number could then be recycled for another file (silent
-// wrong-file reads). A dup pins the open file description, so replacement is
-// safe by construction.
-static FILE* open_pread_stream(const std::string& path, int* outFd) {
-    const int fd = cached_readonly_fd(path);
-    if (fd < 0) return nullptr;
-    const int mine = ::dup(fd);
+// Open `path` as a read-only FILE* backed by pread on a dup'd fd.
+static FILE* open_pread_stream(const std::string& path, int* outFd, off_t* outSize = nullptr) {
+    const int mine = dup_cached_readonly_fd(path, outSize);
     if (mine < 0) return nullptr;
     auto* cookie = new PreadCookie{mine, 0};
     FILE* f = nullptr;
@@ -441,26 +444,28 @@ struct AAssetDirImpl {
 
 
 static bool resolve_asset_path(const std::string& base, const char* filename,
-                               std::string* relOut, std::filesystem::path* fullOut) {
-    const std::string requested = filename;
-    std::error_code ec;
-
-    const auto literal = std::filesystem::path(base) / requested;
-    if (std::filesystem::exists(literal, ec) &&
-        !std::filesystem::is_directory(literal, ec)) {
-        *relOut = requested;
-        *fullOut = literal;
+                               std::string* relOut, std::string* fullOut, long* sizeOut) {
+    struct stat st {};
+    std::string candidate = base;
+    if (!candidate.empty() && candidate.back() != '/') candidate.push_back('/');
+    candidate += filename;
+    if (::stat(candidate.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+        *relOut = filename;
+        *fullOut = std::move(candidate);
+        *sizeOut = static_cast<long>(st.st_size);
         return true;
     }
 
     // Fallback: the caller passed the zip entry name rather than an assets-relative path.
-    if (requested.rfind("assets/", 0) == 0) {
-        const std::string stripped = requested.substr(7);
-        const auto alternate = std::filesystem::path(base) / stripped;
-        if (std::filesystem::exists(alternate, ec) &&
-            !std::filesystem::is_directory(alternate, ec)) {
+    if (std::strncmp(filename, "assets/", 7) == 0) {
+        const char* stripped = filename + 7;
+        std::string alternate = base;
+        if (!alternate.empty() && alternate.back() != '/') alternate.push_back('/');
+        alternate += stripped;
+        if (::stat(alternate.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
             *relOut = stripped;
-            *fullOut = alternate;
+            *fullOut = std::move(alternate);
+            *sizeOut = static_cast<long>(st.st_size);
             return true;
         }
     }
@@ -476,53 +481,45 @@ static AAssetImpl* open_asset(const char* filename) {
     }
 
     std::string rel;
-    std::filesystem::path full;
+    std::string full;
     long startOffset = 0;
     long entryLength = 0;
 
-    if (!resolve_asset_path(base, filename, &rel, &full)) {
-        // Fallback: serve the entry out of base.apk, which APKExtractor keeps next
-        // to the extracted tree.
-        const auto appDir = std::filesystem::path(base).parent_path();
-        const auto baseApk = appDir / "base.apk";
-        std::error_code ec;
-        if (std::filesystem::exists(baseApk, ec)) {
-            // The bare name is only tried when it already names an assets/ path: games that pass the zip entry name itself.
-
-
-
-
-
-
-            const std::string semantic = "assets/" + std::string(filename);
-            std::string candidates[2] = {semantic, filename};
-            for (const std::string& entryName : candidates) {
-                if (entryName.rfind("assets/", 0) != 0) continue;
-                uint64_t payloadOff = 0, payloadSize = 0;
-                uint16_t method = 0;
-                if (!zip_stat_entry(baseApk.string(), entryName, &payloadOff,
-                                    &payloadSize, &method)) {
-                    continue;
-                }
-                if (method == 0) {
-                    rel = filename;
-                    full = baseApk;
-                    startOffset = static_cast<long>(payloadOff);
-                    entryLength = static_cast<long>(payloadSize);
-                } else {
-                    const auto& remapper = VFSPathRemapper::getInstance();
-                    const std::string cached = extract_jar_entry_to_cache(
-                            baseApk.string(), entryName, remapper.androidRoot());
-                    if (cached.empty()) continue;
-                    rel = filename;
-                    full = cached;
-                }
-                break;
+    if (!resolve_asset_path(base, filename, &rel, &full, &entryLength)) {
+        // Fallback: serve the entry out of base.apk via the in-memory ZIP index.
+        std::string_view dirView(base);
+        while (dirView.size() > 1 && dirView.back() == '/') dirView.remove_suffix(1);
+        const size_t slash = dirView.find_last_of('/');
+        const std::string baseApk =
+            (slash == std::string_view::npos ? std::string() : std::string(dirView.substr(0, slash + 1))) + "base.apk";
+        const std::string semantic = "assets/" + std::string(filename);
+        const std::string candidates[2] = {semantic, filename};
+        for (const std::string& entryName : candidates) {
+            if (entryName.rfind("assets/", 0) != 0) continue;
+            uint64_t payloadOff = 0, payloadSize = 0;
+            uint16_t method = 0;
+            if (!zip_stat_entry(baseApk, entryName, &payloadOff, &payloadSize, &method)) {
+                continue;
             }
+            if (method == 0) {
+                rel = filename;
+                full = baseApk;
+                startOffset = static_cast<long>(payloadOff);
+                entryLength = static_cast<long>(payloadSize);
+            } else {
+                const auto& remapper = VFSPathRemapper::getInstance();
+                const std::string cached = extract_jar_entry_to_cache(
+                        baseApk, entryName, remapper.androidRoot());
+                if (cached.empty()) continue;
+                rel = filename;
+                full = cached;
+                entryLength = static_cast<long>(payloadSize);
+            }
+            break;
         }
     }
 
-    if (full.empty() || !std::filesystem::exists(full)) {
+    if (full.empty()) {
         // Name the path that was looked for, not just the fact of failure.
         std::string message = "AAssetManager_open: not found '";
         message += filename;
@@ -547,29 +544,28 @@ static AAssetImpl* open_asset(const char* filename) {
     FILE* f = nullptr;
     int streamFd = -1;
     if (startOffset > 0) {
-        // Archive-backed slice: validate the central-directory figures against
-        // the real file first. A truncated/lying directory used to mmap and
-        // fault past EOF as SIGBUS on the guest thread (then misattributed to
-        // the engine), or silently serve a short slice.
-        struct stat st;
-        if (::stat(full.string().c_str(), &st) != 0) return nullptr;
-        const auto fsize = static_cast<uint64_t>(st.st_size);
+        // Archive-backed slice: pread on cached fd and validate bounds against cached archive size.
+        off_t cachedSize = 0;
+        f = open_pread_stream(full, &streamFd, &cachedSize);
+        if (!f) return nullptr;
+        const auto fsize = static_cast<uint64_t>(cachedSize);
         const auto off = static_cast<uint64_t>(startOffset);
         const auto want = static_cast<uint64_t>(entryLength);
-        if (want > fsize || off > fsize - want) return nullptr;
-        // Archive-backed slice: pread on a cached fd, no per-asset open/close.
-        f = open_pread_stream(full.string(), &streamFd);
+        if (want > fsize || off > fsize - want) {
+            std::fclose(f);
+            return nullptr;
+        }
     } else {
-        f = std::fopen(full.string().c_str(), "rb");
+        f = std::fopen(full.c_str(), "rb");
     }
     if (!f) return nullptr;
 
     long len = entryLength;
-    if (len <= 0) {
+    if (len < 0) {
         std::fseek(f, 0, SEEK_END);
         len = std::ftell(f);
         std::fseek(f, 0, SEEK_SET);
-    } else {
+    } else if (startOffset > 0) {
         std::fseek(f, startOffset, SEEK_SET);
     }
 
@@ -579,7 +575,7 @@ static AAssetImpl* open_asset(const char* filename) {
     asset->offset = 0;
     asset->startOffset = startOffset;
     asset->name = rel;
-    asset->path = full.string();
+    asset->path = std::move(full);
     asset->buffer = nullptr;
     asset->bufferSize = 0;
     asset->mmapBase = nullptr;
@@ -811,7 +807,7 @@ extern "C" int bionic_AAsset_read(void* asset, void* buf, size_t count) {
     const off_t filePos = static_cast<off_t>(a->startOffset) + static_cast<off_t>(a->offset);
     ssize_t n;
     if (a->streamFd >= 0) {
-        n = ::pread(a->streamFd, buf, to_read, filePos);
+        n = pread_retry(a->streamFd, buf, to_read, filePos);
     } else {
         ::fseeko(a->file, filePos, SEEK_SET);
         n = std::fread(buf, 1, to_read, a->file);
@@ -821,7 +817,7 @@ extern "C" int bionic_AAsset_read(void* asset, void* buf, size_t count) {
     return static_cast<int>(n);
 }
 
-extern "C" int bionic_AAsset_seek(void* asset, long offset, int whence) {
+extern "C" long bionic_AAsset_seek(void* asset, long offset, int whence) {
     auto* a = static_cast<AAssetImpl*>(asset);
     if (!a) return -1;
     long target = 0;
@@ -829,7 +825,7 @@ extern "C" int bionic_AAsset_seek(void* asset, long offset, int whence) {
     else if (whence == SEEK_CUR) target = a->offset + offset;
     else if (whence == SEEK_END) target = a->length + offset;
     else return -1;
-    if (target < 0) return -1;
+    if (target < 0 || target > a->length) return -1;
     a->offset = target;
     // Archive-backed with a pread stream: the FILE* holds the archive position
     // with no asset framing, so only the loose-file case seeks here.
@@ -838,7 +834,7 @@ extern "C" int bionic_AAsset_seek(void* asset, long offset, int whence) {
     } else if (a->startOffset <= 0) {
         std::fseek(a->file, a->offset, SEEK_SET);
     }
-    return static_cast<int>(a->offset);
+    return a->offset;
 }
 
 extern "C" int64_t bionic_AAsset_seek64(void* asset, int64_t offset, int whence) {
@@ -849,7 +845,7 @@ extern "C" int64_t bionic_AAsset_seek64(void* asset, int64_t offset, int whence)
     else if (whence == SEEK_CUR) target = static_cast<int64_t>(a->offset) + offset;
     else if (whence == SEEK_END) target = static_cast<int64_t>(a->length) + offset;
     else return -1;
-    if (target < 0) return -1;
+    if (target < 0 || target > static_cast<int64_t>(a->length)) return -1;
     a->offset = static_cast<long>(target);
     // Archive-backed with a pread stream: the FILE* holds the archive position
     // with no asset framing, so only the loose-file case seeks here.
@@ -881,7 +877,6 @@ extern "C" const void* bionic_AAsset_getBuffer(void* asset) {
             a->buffer = static_cast<char*>(mapped) + pageDiff;
             a->bufferSize = static_cast<size_t>(a->length);
             a->bufferMapped = true;
-            a->offset = a->length;
             trace_buffer("AAsset_getBuffer mapped", a->name,
                          static_cast<uint64_t>(a->length), /*mapped=*/true);
             return a->buffer;
@@ -890,17 +885,33 @@ extern "C" const void* bionic_AAsset_getBuffer(void* asset) {
 
     void* buf = std::malloc(static_cast<size_t>(a->length));
     if (!buf) return nullptr;
-    std::fseek(a->file, a->startOffset, SEEK_SET);
-    const size_t got = std::fread(buf, 1, static_cast<size_t>(a->length), a->file);
-    if (got != static_cast<size_t>(a->length)) {
-        std::free(buf);
-        return nullptr;
+    if (a->streamFd >= 0) {
+        size_t done = 0;
+        while (done < static_cast<size_t>(a->length)) {
+            const ssize_t r = pread_retry(
+                a->streamFd, static_cast<char*>(buf) + done,
+                static_cast<size_t>(a->length) - done,
+                static_cast<off_t>(a->startOffset) + static_cast<off_t>(done));
+            if (r <= 0) {
+                std::free(buf);
+                return nullptr;
+            }
+            done += static_cast<size_t>(r);
+        }
+    } else {
+        const off_t savedPos = ::ftello(a->file);
+        ::fseeko(a->file, static_cast<off_t>(a->startOffset), SEEK_SET);
+        const size_t got = std::fread(buf, 1, static_cast<size_t>(a->length), a->file);
+        if (savedPos >= 0) ::fseeko(a->file, savedPos, SEEK_SET);
+        if (got != static_cast<size_t>(a->length)) {
+            std::free(buf);
+            return nullptr;
+        }
     }
     a->buffer = buf;
-    a->bufferSize = got;
+    a->bufferSize = static_cast<size_t>(a->length);
     a->bufferMapped = false;
-    a->offset = static_cast<long>(got);
-    trace_buffer("AAsset_getBuffer copied", a->name, static_cast<uint64_t>(got),
+    trace_buffer("AAsset_getBuffer copied", a->name, static_cast<uint64_t>(a->length),
                  /*mapped=*/false);
     return buf;
 }
@@ -936,7 +947,7 @@ extern "C" int kudroid_asset_resolve_bytes(const char* filename, char** outPath,
     // bionic_AAsset_close without a forward declaration.
     if (asset->file) std::fclose(asset->file);
     delete asset;
-    if (length <= 0) return -1;
+    if (length < 0) return -1;
     {
         // Every successful resolve, first 60 then sampled: names the file and the exact
         // slice handed back, so a wrong offset or a cache-vs-apk route is visible.

@@ -492,13 +492,30 @@ final class ViewInteraction {
                 if (a == null) {
                     return;
                 }
-                final long now = frameTimeNanos / 1000000L;
+                if (!a.isInitialized()) {
+                    final View parent = hostView.mParent;
+                    final int pw = parent != null ? parent.getWidth() : 0;
+                    final int ph = parent != null ? parent.getHeight() : 0;
+                    a.initialize(hostView.getWidth(), hostView.getHeight(), pw, ph);
+                }
+                final boolean wasStarted = a.hasStarted();
+                final long now = android.view.animation.AnimationUtils.currentAnimationTimeMillis();
                 final boolean more = a.getTransformation(now, transformation);
+                if (!wasStarted && a.hasStarted()) {
+                    hostView.onAnimationStart();
+                    if (hostView.mCurrentAnimation != a) {
+                        hostView.invalidate();
+                        return;
+                    }
+                }
                 if (more) {
                     hostView.invalidate();
                     ViewInteraction.scheduleAnimationTick(hostView);
                 } else {
-                    hostView.mCurrentAnimation = null;
+                    hostView.onAnimationEnd();
+                    if (hostView.mCurrentAnimation == a) {
+                        hostView.mCurrentAnimation = null;
+                    }
                     hostView.invalidate();
                 }
             }

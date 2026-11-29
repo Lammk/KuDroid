@@ -108,6 +108,13 @@ public class WebView extends FrameLayout {
         command(steps < 0 ? 6 : 7, 0, null, null, steps, 0, 0, 0);
     }
     public void stopLoading() { command(9, 0, null, null, 0, 0, 0, 0); }
+    public void clearHistory() { backCount = 0; forwardCount = 0; }
+    public void clearCache(boolean includeDiskFiles) {}
+    public void clearFormData() {}
+    public void onPause() {}
+    public void onResume() {}
+    public void pauseTimers() {}
+    public void resumeTimers() {}
     public void destroy() {
         if (destroyed) return;
         nativeCommand(handle, 10, 0, null, null, 0, 0, 0, 0);
@@ -144,7 +151,11 @@ public class WebView extends FrameLayout {
             if (next == null || next == context) break;
             context = next;
         }
-        if (context instanceof Activity) ((Activity) context).finish();
+        if (context instanceof Activity) {
+            Activity activity = (Activity) context;
+            activity.onBackPressed();
+            if (!activity.isFinishing()) activity.finish();
+        }
     }
     public static void dispatchNativeEvent(long handle, int event, long request, String text, String detail, int flags) {
         WeakReference<WebView> reference;

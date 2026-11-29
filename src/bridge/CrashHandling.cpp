@@ -86,11 +86,11 @@ struct JniGuardFault {
 };
 static thread_local JniGuardFault g_jniGuardFault;
 
-// Dedicated alternate stack for signal handlers. Stored at file scope because after
-// siglongjmp out of a handler, the kernel still treats the alt stack as active;
-// it must be re-armed for subsequent crash handling.
+// Dedicated alternate stack for signal handlers. Only the installing thread
+// (main thread) arms and re-arms this static buffer so secondary threads never
+// share one stack frame across concurrent signals.
 static char g_altSignalStack[64 * 1024];
-static bool g_altStackArmed = false;
+static thread_local bool t_altStackArmed = false;
 
 static void armAltSignalStack(void) {
     stack_t ss;
@@ -98,7 +98,7 @@ static void armAltSignalStack(void) {
     ss.ss_sp = g_altSignalStack;
     ss.ss_size = sizeof(g_altSignalStack);
     ss.ss_flags = 0;
-    g_altStackArmed = (sigaltstack(&ss, nullptr) == 0);
+    t_altStackArmed = (sigaltstack(&ss, nullptr) == 0);
 }
 
 // Invoke JNI_OnLoad under signal protection. sigsetjmp is placed in a dedicated function
@@ -121,9 +121,8 @@ int kudroid_call_jni_onload_guarded(jint (*fn)(JavaVM*, void*),
     kuart_save_thread_state(const_cast<size_t*>(kuartState));
 
     if (sigsetjmp(g_jniGuardJmp, 1) != 0) {
-        // Return from signal handler — re-arm alternate stack since siglongjmp
-        // does not unwind the alt stack context normally.
-        if (g_altStackArmed) armAltSignalStack();
+        // Return from signal handler — re-arm alternate stack on the owning thread only.
+        if (t_altStackArmed) armAltSignalStack();
         kuart_restore_thread_state(const_cast<const size_t*>(kuartState));
         return g_jniGuardSignal > 0 ? g_jniGuardSignal : 1;
     }
@@ -230,7 +229,7 @@ void installCrashHandlers(void) {
     {
         // Fixed 64KB static stack (SIGSTKSZ is no longer constant on new glibc).
         armAltSignalStack();
-        if (g_altStackArmed) {
+        if (t_altStackArmed) {
             sa.sa_flags |= SA_ONSTACK;
         }
     }

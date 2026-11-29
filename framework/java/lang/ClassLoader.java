@@ -43,8 +43,36 @@ public class ClassLoader {
         return null;
     }
 
+    public java.util.Enumeration<java.net.URL> getResources(String name) throws java.io.IOException {
+        if (name == null) throw new NullPointerException("name == null");
+        java.util.ArrayList<java.net.URL> urls = new java.util.ArrayList<java.net.URL>();
+        if (parent != null) {
+            java.util.Enumeration<java.net.URL> parentUrls = parent.getResources(name);
+            if (parentUrls != null) {
+                while (parentUrls.hasMoreElements()) urls.add(parentUrls.nextElement());
+            }
+        }
+        java.util.Enumeration<java.net.URL> own = findResources(name);
+        if (own != null) {
+            while (own.hasMoreElements()) urls.add(own.nextElement());
+        }
+        return java.util.Collections.enumeration(urls);
+    }
+
+    protected java.util.Enumeration<java.net.URL> findResources(String name)
+            throws java.io.IOException {
+        java.net.URL url = findResource(name);
+        if (url == null) return java.util.Collections.emptyEnumeration();
+        return java.util.Collections.enumeration(java.util.Collections.singletonList(url));
+    }
+
     public static java.net.URL getSystemResource(String name) {
         return getSystemClassLoader().getResource(name);
+    }
+
+    public static java.util.Enumeration<java.net.URL> getSystemResources(String name)
+            throws java.io.IOException {
+        return getSystemClassLoader().getResources(name);
     }
 
     public static java.io.InputStream getSystemResourceAsStream(String name) {

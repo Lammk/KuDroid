@@ -9,74 +9,112 @@ import java.io.Serializable;
 public class SynchronousQueue<E> extends AbstractQueue<E> implements BlockingQueue<E>, Serializable {
     private static final long serialVersionUID = -3223113410248163686L;
 
-    // Single handoff slot: put waits for a taker, take waits for a putter.
-    private E item = null;
-    private boolean hasItem = false;
+    private final boolean fair;
+    private transient Waiter<E> producers;
+    private transient Waiter<E> consumers;
 
-    public SynchronousQueue() {}
-    public SynchronousQueue(boolean fair) {}
-
-    public synchronized void put(E e) throws InterruptedException {
-        if (e == null) throw new NullPointerException();
-        while (hasItem) wait();
-        item = e;
-        hasItem = true;
-        notifyAll();
-        while (hasItem) wait();
+    private static final class Waiter<E> {
+        E value;
+        boolean matched;
+        Waiter<E> next;
+        Waiter(E value) { this.value = value; }
     }
 
-    public synchronized boolean offer(E e, long timeout, TimeUnit unit) throws InterruptedException {
-        if (e == null) throw new NullPointerException();
-        long deadline = System.currentTimeMillis() + unit.toMillis(timeout);
-        while (hasItem) {
-            long remaining = deadline - System.currentTimeMillis();
-            if (remaining <= 0) return false;
-            wait(remaining);
-        }
-        item = e;
-        hasItem = true;
+    public SynchronousQueue() { this(false); }
+    public SynchronousQueue(boolean fair) { this.fair = fair; }
+
+    // Transfers complete only when an opposite waiter accepts them.
+    private E match(E value, boolean producer) {
+        Waiter<E> other = producer ? consumers : producers;
+        if (other == null) return null;
+        if (producer) consumers = other.next;
+        else producers = other.next;
+        other.next = null;
+        if (producer) other.value = value;
+        other.matched = true;
         notifyAll();
-        return true;
+        return other.value;
+    }
+
+    private void enqueue(Waiter<E> waiter, boolean producer) {
+        Waiter<E> head = producer ? producers : consumers;
+        if (fair && head != null) {
+            Waiter<E> tail = head;
+            while (tail.next != null) tail = tail.next;
+            tail.next = waiter;
+        } else {
+            waiter.next = head;
+            head = waiter;
+        }
+        if (producer) producers = head;
+        else consumers = head;
+    }
+
+    private void removeWaiter(Waiter<E> waiter, boolean producer) {
+        Waiter<E> head = producer ? producers : consumers;
+        if (head == waiter) head = waiter.next;
+        else {
+            Waiter<E> previous = head;
+            while (previous != null && previous.next != waiter) previous = previous.next;
+            if (previous != null) previous.next = waiter.next;
+        }
+        if (producer) producers = head;
+        else consumers = head;
+        waiter.next = null;
+        waiter.value = null;
+    }
+
+    private synchronized E transfer(E value, boolean producer, boolean timed, long nanos)
+            throws InterruptedException {
+        if (Thread.interrupted()) throw new InterruptedException();
+        E accepted = match(value, producer);
+        if (accepted != null) return accepted;
+        if (timed && nanos <= 0) return null;
+        Waiter<E> waiter = new Waiter<E>(value);
+        enqueue(waiter, producer);
+        long start = timed ? System.nanoTime() : 0;
+        try {
+            while (!waiter.matched) {
+                if (timed) {
+                    long elapsed = System.nanoTime() - start;
+                    if (elapsed >= nanos) return null;
+                    // Bound each wait so saturated timeouts cannot overflow the host clock.
+                    long remaining = Math.min(nanos - elapsed, 86400000000000L);
+                    wait(remaining / 1000000L, (int) (remaining % 1000000L));
+                } else wait();
+            }
+            return waiter.value;
+        } catch (InterruptedException interrupted) {
+            if (!waiter.matched) throw interrupted;
+            Thread.currentThread().interrupt();
+            return waiter.value;
+        } finally {
+            if (!waiter.matched) removeWaiter(waiter, producer);
+        }
+    }
+
+    public void put(E e) throws InterruptedException {
+        if (e == null) throw new NullPointerException();
+        transfer(e, true, false, 0);
+    }
+
+    public boolean offer(E e, long timeout, TimeUnit unit) throws InterruptedException {
+        if (e == null) throw new NullPointerException();
+        return transfer(e, true, true, unit.toNanos(timeout)) != null;
     }
 
     public synchronized boolean offer(E e) {
         if (e == null) throw new NullPointerException();
-        if (hasItem) return false;
-        item = e;
-        hasItem = true;
-        notifyAll();
-        return true;
+        return match(e, true) != null;
     }
 
-    public synchronized E take() throws InterruptedException {
-        while (!hasItem) wait();
-        E e = item;
-        item = null;
-        hasItem = false;
-        notifyAll();
-        return e;
+    public E take() throws InterruptedException { return transfer(null, false, false, 0); }
+
+    public E poll(long timeout, TimeUnit unit) throws InterruptedException {
+        return transfer(null, false, true, unit.toNanos(timeout));
     }
 
-    public synchronized E poll(long timeout, TimeUnit unit) throws InterruptedException {
-        if (!hasItem) {
-            long deadline = System.currentTimeMillis() + unit.toMillis(timeout);
-            long remaining = deadline - System.currentTimeMillis();
-            while (!hasItem && remaining > 0) {
-                wait(remaining);
-                remaining = deadline - System.currentTimeMillis();
-            }
-            if (!hasItem) return null;
-        }
-        E e = item;
-        item = null;
-        hasItem = false;
-        notifyAll();
-        return e;
-    }
-
-    public E poll() {
-        return null;
-    }
+    public synchronized E poll() { return match(null, false); }
 
     public boolean isEmpty() {
         return true;
@@ -105,10 +143,12 @@ public class SynchronousQueue<E> extends AbstractQueue<E> implements BlockingQue
     }
 
     public boolean removeAll(Collection<?> c) {
+        if (c == null) throw new NullPointerException();
         return false;
     }
 
     public boolean retainAll(Collection<?> c) {
+        if (c == null) throw new NullPointerException();
         return false;
     }
 
@@ -131,14 +171,18 @@ public class SynchronousQueue<E> extends AbstractQueue<E> implements BlockingQue
     }
 
     public int drainTo(Collection<? super E> c) {
-        if (c == null) throw new NullPointerException();
-        if (c == this) throw new IllegalArgumentException();
-        return 0;
+        return drainTo(c, Integer.MAX_VALUE);
     }
 
     public int drainTo(Collection<? super E> c, int maxElements) {
         if (c == null) throw new NullPointerException();
         if (c == this) throw new IllegalArgumentException();
-        return 0;
+        int count = 0;
+        E value;
+        while (count < maxElements && (value = poll()) != null) {
+            c.add(value);
+            count++;
+        }
+        return count;
     }
 }

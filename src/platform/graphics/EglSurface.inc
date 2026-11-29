@@ -30,6 +30,7 @@ typedef unsigned int EGLenum;
 
 typedef EGLSurface (*PFN_eglCreateWindowSurface)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint*);
 typedef EGLBoolean (*PFN_eglDestroySurface)(EGLDisplay, EGLSurface);
+static std::mutex s_activeEglMtx;
 static EGLSurface s_activeEglSurface = nullptr;
 static EGLDisplay s_activeEglDisplay = nullptr;
 
@@ -60,7 +61,8 @@ static void trace_buffer_payload(const char* api, unsigned target, long offset,
             g_indexPayloadCalls.fetch_add(1, std::memory_order_relaxed);
     }
     static std::atomic<unsigned> calls{0};
-    if (calls.fetch_add(1, std::memory_order_relaxed) < 96)
+    if (calls.load(std::memory_order_relaxed) < 96 &&
+        calls.fetch_add(1, std::memory_order_relaxed) < 96)
         KLOG(kInfo, "KuDroidGPU", "GL buffer input: api=%s target=0x%x offset=%ld size=%ld data=%u caller=%p",
              api, target, offset, size, data != nullptr, caller);
 }
@@ -115,35 +117,57 @@ extern "C" EGLSurface bionic_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig co
         trace_render_layer(nativeWin, "before-create");
         EGLSurface s = host_func(dpy, config, nativeWin, attrib_list);
         trace_render_layer(nativeWin, "after-create");
-        if (!s && s_activeEglSurface && host_destroy) {
-            gpuLog("eglCreateWindowSurface failed, auto-recycling stale EGLSurface %p on layer %p...", s_activeEglSurface, (void*)nativeWin);
-            host_destroy(s_activeEglDisplay ? s_activeEglDisplay : dpy, s_activeEglSurface);
-            unregister_egl_layer(s_activeEglSurface);
-            s_activeEglSurface = nullptr;
-            nativeWin = (EGLNativeWindowType)resolveRenderLayer();
-            s = host_func(dpy, config, nativeWin, attrib_list);
+        if (!s && host_destroy) {
+            EGLSurface staleSurface = nullptr;
+            EGLDisplay staleDisplay = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(s_activeEglMtx);
+                staleSurface = s_activeEglSurface;
+                staleDisplay = s_activeEglDisplay;
+                s_activeEglSurface = nullptr;
+                s_activeEglDisplay = nullptr;
+            }
+            if (staleSurface) {
+                gpuLog("eglCreateWindowSurface failed, auto-recycling stale EGLSurface %p on layer %p...", staleSurface, (void*)nativeWin);
+                host_destroy(staleDisplay ? staleDisplay : dpy, staleSurface);
+                unregister_egl_layer(staleSurface);
+                nativeWin = (EGLNativeWindowType)resolveRenderLayer();
+                s = host_func(dpy, config, nativeWin, attrib_list);
+            }
         }
         objc_autoreleasePoolPop(pool);
         gpuLog("eglCreateWindowSurface returned %p", (void*)s);
         if (s) {
             register_egl_layer(s, resolvedLayer, windowKey);
+            std::lock_guard<std::mutex> lock(s_activeEglMtx);
             s_activeEglSurface = s;
             s_activeEglDisplay = dpy;
         }
         return s;
 #else
         EGLSurface s = host_func(dpy, config, nativeWin, attrib_list);
-        if (!s && s_activeEglSurface && host_destroy) {
-            gpuLog("eglCreateWindowSurface failed, auto-recycling stale EGLSurface %p on layer %p...", s_activeEglSurface, (void*)nativeWin);
-            host_destroy(s_activeEglDisplay ? s_activeEglDisplay : dpy, s_activeEglSurface);
-            unregister_egl_layer(s_activeEglSurface);
-            s_activeEglSurface = nullptr;
-            nativeWin = (EGLNativeWindowType)resolveRenderLayer();
-            s = host_func(dpy, config, nativeWin, attrib_list);
+        if (!s && host_destroy) {
+            EGLSurface staleSurface = nullptr;
+            EGLDisplay staleDisplay = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(s_activeEglMtx);
+                staleSurface = s_activeEglSurface;
+                staleDisplay = s_activeEglDisplay;
+                s_activeEglSurface = nullptr;
+                s_activeEglDisplay = nullptr;
+            }
+            if (staleSurface) {
+                gpuLog("eglCreateWindowSurface failed, auto-recycling stale EGLSurface %p on layer %p...", staleSurface, (void*)nativeWin);
+                host_destroy(staleDisplay ? staleDisplay : dpy, staleSurface);
+                unregister_egl_layer(staleSurface);
+                nativeWin = (EGLNativeWindowType)resolveRenderLayer();
+                s = host_func(dpy, config, nativeWin, attrib_list);
+            }
         }
         gpuLog("eglCreateWindowSurface returned %p", (void*)s);
         if (s) {
             register_egl_layer(s, resolvedLayer, windowKey);
+            std::lock_guard<std::mutex> lock(s_activeEglMtx);
             s_activeEglSurface = s;
             s_activeEglDisplay = dpy;
         }
@@ -175,6 +199,7 @@ extern "C" void kudroid_gpu_cleanup_on_test_exit(void) {
         tls_autorelease_pool = nullptr;
     }
 #endif
+    g_hardwareSurfacesVisible.store(true, std::memory_order_release);
     gpuLog("kudroid_gpu_cleanup_on_test_exit: GPU state cleaned up successfully");
 }
 
@@ -282,12 +307,14 @@ extern "C" EGLContext bionic_eglCreateContext(EGLDisplay dpy, EGLConfig config,
     }
     gpuLog("eglCreateContext: calling ANGLE...");
     EGLContext ctx = f(dpy, config, share_context, attrib_list);
+    if (ctx) es31_context_created(ctx, share_context);
     gpuLog("eglCreateContext -> %p", (void*)ctx);
     return ctx;
 }
 
 static std::mutex g_glDiagnosticsMutex;
 static std::unordered_set<void*> g_glDiagnosticContexts;
+static bool gpu_diag_enabled();
 
 static void gl_diagnostic_message(unsigned int source, unsigned int type, unsigned int id,
                                   unsigned int severity, int length, const char* message,
@@ -322,6 +349,8 @@ static void install_gl_diagnostics(void* context) {
     KLOG(kInfo, "KuDroidGPU", "GL draw backend: arrays=%p elements=%p arrays_instanced=%p elements_instanced=%p",
          GL_FUNC_CACHED("glDrawArrays"), GL_FUNC_CACHED("glDrawElements"),
          GL_FUNC_CACHED("glDrawArraysInstanced"), GL_FUNC_CACHED("glDrawElementsInstanced"));
+    // Keep KHR_debug output opt-in so driver validation hooks stay off the hot draw path.
+    if (!gpu_diag_enabled()) return;
     const char* extensions = strings(0x1F03);
     if (!extensions || !std::strstr(extensions, "GL_KHR_debug")) return;
     using Callback = void (*)(unsigned int, unsigned int, unsigned int, unsigned int, int, const char*, const void*);
@@ -346,6 +375,7 @@ extern "C" EGLBoolean bionic_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
     if (!f) { EGL_FORWARD_ERR("eglDestroyContext", ""); return EGL_FALSE; }
     EGLBoolean r = f(dpy, ctx);
     if (r) {
+        es31_context_destroyed(ctx);
         surface_texture::context_destroyed(ctx);
         std::lock_guard<std::mutex> lock(g_glDiagnosticsMutex);
         g_glDiagnosticContexts.erase(ctx);
@@ -367,10 +397,13 @@ extern "C" EGLBoolean bionic_eglDestroySurface(EGLDisplay dpy, EGLSurface surfac
     auto f = eglFn<EGLBoolean(EGLDisplay, EGLSurface)>("eglDestroySurface");
     if (!f) { EGL_FORWARD_ERR("eglDestroySurface", ""); return EGL_FALSE; }
     EGLBoolean r = f(dpy, surface);
-    if (r) unregister_egl_layer(surface);
-    if (r && surface == s_activeEglSurface) {
-        s_activeEglSurface = nullptr;
-        s_activeEglDisplay = nullptr;
+    if (r) {
+        unregister_egl_layer(surface);
+        std::lock_guard<std::mutex> lock(s_activeEglMtx);
+        if (surface == s_activeEglSurface) {
+            s_activeEglSurface = nullptr;
+            s_activeEglDisplay = nullptr;
+        }
     }
     gpuLog("eglDestroySurface(%p) -> %s", (void*)surface, r ? "true" : "false");
     return r;
@@ -672,8 +705,15 @@ extern "C" EGLBoolean bionic_eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface
 
 extern "C" EGLBoolean bionic_eglReleaseThread(void) {
     auto f = eglFn<EGLBoolean(void)>("eglReleaseThread");
+    EGLBoolean r = f ? f() : EGL_TRUE;
+#if defined(__APPLE__)
+    if (r && tls_autorelease_pool) {
+        objc_autoreleasePoolPop(tls_autorelease_pool);
+        tls_autorelease_pool = nullptr;
+    }
+#endif
+    if (r) surface_texture::context_changed();
     if (!f) { EGL_FORWARD_ERR("eglReleaseThread", ""); return EGL_TRUE; }
-    EGLBoolean r = f();
     gpuLog("eglReleaseThread -> %s", r ? "true" : "false");
     return r;
 }

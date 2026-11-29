@@ -30,4 +30,14 @@ public final class PackageClassLoader extends ClassLoader {
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         return loadClass(name);
     }
+
+    @Override
+    protected java.net.URL findResource(String name) {
+        return ClassLoader.getSystemClassLoader().getResource(name);
+    }
+
+    @Override
+    protected java.util.Enumeration<java.net.URL> findResources(String name) throws java.io.IOException {
+        return ClassLoader.getSystemClassLoader().getResources(name);
+    }
 }

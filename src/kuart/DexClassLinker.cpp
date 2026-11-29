@@ -112,15 +112,21 @@ DexClassLinker::DexClassLinker() {
 }
 DexClassLinker::~DexClassLinker() { ClearFastResolutionCaches(); }
 
-DexClassLinker::LoaderScope::LoaderScope(DexClassLinker* linker, uint32_t loader)
-    : previous_linker_(current_linker), previous_loader_(current_loader) {
-    current_linker = linker;
-    current_loader = loader;
+DexClassLinker::LoaderScope::LoaderScope(DexClassLinker* linker, uint32_t loader) {
+    if (current_linker != linker || current_loader != loader) {
+        previous_linker_ = current_linker;
+        previous_loader_ = current_loader;
+        current_linker = linker;
+        current_loader = loader;
+        changed_ = true;
+    }
 }
 
 DexClassLinker::LoaderScope::~LoaderScope() {
-    current_linker = previous_linker_;
-    current_loader = previous_loader_;
+    if (changed_) {
+        current_linker = previous_linker_;
+        current_loader = previous_loader_;
+    }
 }
 
 uint32_t DexClassLinker::CurrentLoader() const {
@@ -152,6 +158,12 @@ bool DexClassLinker::AddDexFile(const uint8_t* bytes, size_t size,
                                 const std::string& location, std::string* error_msg,
                                 bool boot_class_path) {
     std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
+    if (bytes == nullptr || size < sizeof(art::DexFile::Header) ||
+        reinterpret_cast<uintptr_t>(bytes) % alignof(art::DexFile::Header) != 0) {
+        last_error_ = "AddDexFile(" + location + "): null, truncated or unaligned DEX buffer";
+        if (error_msg != nullptr) *error_msg = last_error_;
+        return false;
+    }
     const art::DexFileLoader loader;
     std::string local_error;
     std::unique_ptr<const art::DexFile> dex_file = loader.Open(
@@ -550,7 +562,8 @@ DexClass* DexClassLinker::LoadClassFromDexFile(const art::DexFile& dex_file,
         method.declaring_class = klass;
         method.dex_file = &dex_file;
         method.code_item = m.GetCodeItem();
-        method.arg_words = CountArgWords(dex_file.GetMethodShorty(method_id),
+        method.shorty = dex_file.GetMethodShorty(method_id);
+        method.arg_words = CountArgWords(method.shorty,
                                         (m.GetAccessFlags() & art::kAccStatic) != 0);
         if (method.code_item != nullptr) {
             art::CodeItemDataAccessor code(dex_file, method.code_item);
@@ -579,6 +592,7 @@ bool DexClassLinker::LinkClass(DexClass* klass) {
     if (klass == nullptr) return false;
     if (klass->status == DexClass::Status::kError) return false;
     if (klass->status == DexClass::Status::kLinked ||
+        klass->status == DexClass::Status::kInitializing ||
         klass->status == DexClass::Status::kInitialized) {
         return true;
     }
@@ -603,29 +617,34 @@ bool DexClassLinker::LinkClass(DexClass* klass) {
     }
     klass->object_size = offset;
 
-    // vtable: copy parent entries, overriding on name+signature match.
+    // Interface methods do not belong to a class vtable; leave their indices invalid
+    // so class-vtable dispatch never indexes a receiver vtable with an interface slot.
     klass->vtable.clear();
-    if (klass->superclass != nullptr) {
-        klass->vtable = klass->superclass->vtable;
-    }
-    for (DexMethod& m : klass->virtual_methods) {
-        if (m.IsStatic() || m.IsConstructor()) continue;
-
-        bool overridden = false;
-        for (size_t i = 0; i < klass->vtable.size(); ++i) {
-            DexMethod* parent = klass->vtable[i];
-            if (parent == nullptr) continue;
-            if (std::strcmp(parent->name, m.name) == 0 &&
-                std::strcmp(parent->signature, m.signature) == 0) {
-                klass->vtable[i] = &m;
-                m.vtable_index = static_cast<uint16_t>(i);
-                overridden = true;
-                break;
-            }
+    if (!klass->IsInterface()) {
+        if (klass->superclass != nullptr) {
+            klass->vtable = klass->superclass->vtable;
         }
-        if (!overridden) {
-            m.vtable_index = static_cast<uint16_t>(klass->vtable.size());
-            klass->vtable.push_back(&m);
+        for (DexMethod& m : klass->virtual_methods) {
+            if (m.IsStatic() || m.IsConstructor()) continue;
+
+            bool overridden = false;
+            for (size_t i = 0; i < klass->vtable.size(); ++i) {
+                DexMethod* parent = klass->vtable[i];
+                if (parent == nullptr) continue;
+                if (std::strcmp(parent->name, m.name) == 0 &&
+                    std::strcmp(parent->signature, m.signature) == 0) {
+                    klass->vtable[i] = &m;
+                    m.vtable_index = static_cast<uint16_t>(i);
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                if (klass->vtable.size() < DexMethod::kInvalidVTableIndex) {
+                    m.vtable_index = static_cast<uint16_t>(klass->vtable.size());
+                }
+                klass->vtable.push_back(&m);
+            }
         }
     }
 
@@ -647,7 +666,7 @@ DexObject* DexClassLinker::AllocObject(DexClass* klass) {
         }
     }
 
-    void* mem = heap_.Allocate(bytes);
+    void* mem = objects_.Allocate(bytes);
     if (mem == nullptr) return nullptr;
     auto* obj = new (mem) DexObject();
     obj->clazz = klass;
@@ -655,11 +674,10 @@ DexObject* DexClassLinker::AllocObject(DexClass* klass) {
 }
 
 DexArray* DexClassLinker::AllocArray(DexClass* array_class, int32_t length) {
-    if (array_class == nullptr || length < 0) return nullptr;
+    if (array_class == nullptr || !array_class->is_array || length < 0) return nullptr;
     const uint32_t elem_size = ElementSize(array_class->component_type);
     if (elem_size == 0) return nullptr;
-    void* mem = heap_.Allocate(sizeof(DexArray) +
-                               static_cast<size_t>(length) * elem_size);
+    void* mem = objects_.Allocate(sizeof(DexArray) + static_cast<size_t>(length) * elem_size);
     if (mem == nullptr) return nullptr;
     auto* arr = new (mem) DexArray();
     arr->clazz = array_class;
@@ -672,46 +690,93 @@ uint32_t DexClassLinker::ElementSize(const DexClass* component) {
     return FieldSizeForDescriptor(component->descriptor);
 }
 
+DexClass* DexClassLinker::StringClass() {
+    DexClass* k = string_class_.load(std::memory_order_acquire);
+    if (k != nullptr) return k;
+    k = FindClass("Ljava/lang/String;");
+    if (k != nullptr) string_class_.store(k, std::memory_order_release);
+    return k;
+}
+
+DexClass* DexClassLinker::ClassClass() {
+    DexClass* k = class_class_.load(std::memory_order_acquire);
+    if (k != nullptr) return k;
+    k = FindClass("Ljava/lang/Class;");
+    if (k != nullptr) class_class_.store(k, std::memory_order_release);
+    return k;
+}
+
 DexString* DexClassLinker::InternString(const char* utf8) {
     if (utf8 == nullptr) return nullptr;
-    auto it = strings_.find(utf8);
-    if (it != strings_.end()) return it->second;
+    {
+        std::lock_guard<std::mutex> lock(strings_mutex_);
+        auto it = strings_.find(utf8);
+        if (it != strings_.end()) return it->second;
+    }
     DexString* str = NewString(utf8);
-    if (str != nullptr) strings_[utf8] = str;
-    return str;
+    if (str == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(strings_mutex_);
+    auto [it, inserted] = strings_.emplace(utf8, str);
+    return it->second;
 }
 
 DexString* DexClassLinker::InternString(const std::string& utf8) {
-    auto existing = strings_.find(utf8);
-    if (existing != strings_.end()) return existing->second;
+    {
+        std::lock_guard<std::mutex> lock(strings_mutex_);
+        auto existing = strings_.find(utf8);
+        if (existing != strings_.end()) return existing->second;
+    }
     DexString* string = NewString(utf8);
-    if (string) strings_[utf8] = string;
-    return string;
+    if (!string) return nullptr;
+    std::lock_guard<std::mutex> lock(strings_mutex_);
+    auto [it, inserted] = strings_.emplace(utf8, string);
+    return it->second;
+}
+
+char* DexClassLinker::AllocStringPayload(size_t bytes) {
+    return static_cast<char*>(objects_.Allocate(bytes, ObjectSpace::Kind::kRaw));
 }
 
 DexString* DexClassLinker::NewString(const char* utf8) {
     if (utf8 == nullptr) return nullptr;
-    DexClass* string_class = FindClass("Ljava/lang/String;");
-    void* mem = heap_.Allocate(sizeof(DexString));
-    if (mem == nullptr) return nullptr;
+    DexClass* string_class = StringClass();
+    const size_t length = std::strlen(utf8);
+    void* mem = objects_.Allocate(sizeof(DexString));
+    char* bytes = AllocStringPayload(length + 1);
+    if (mem == nullptr || bytes == nullptr) {
+        objects_.Free(mem);
+        objects_.Free(bytes);
+        return nullptr;
+    }
+    std::memcpy(bytes, utf8, length);
     auto* str = new (mem) DexString();
     str->clazz = string_class;  // can be null if the framework is not loaded
-    str->utf8 = heap_.InternString(utf8);
-    str->length = static_cast<uint32_t>(std::strlen(utf8));    bool ascii = true;
+    str->utf8 = bytes;
+    str->length = static_cast<uint32_t>(length);
+    bool ascii = true;
     for (const char* p = utf8; *p != '\0'; ++p) {
         if (static_cast<unsigned char>(*p) >= 0x80) {
             ascii = false;
             break;
         }
     }
-    str->ascii = ascii;    return str;
+    str->ascii = ascii;
+    if (ascii) {
+        str->utf16_length = str->length;
+        str->utf16_length_computed = true;
+    }
+    return str;
 }
 
 DexString* DexClassLinker::NewString(const std::string& utf8) {
-    DexClass* stringClass = FindClass("Ljava/lang/String;");
-    void* memory = heap_.Allocate(sizeof(DexString));
-    char* bytes = static_cast<char*>(heap_.Allocate(utf8.size() + 1));
-    if (!memory || !bytes) return nullptr;
+    DexClass* stringClass = StringClass();
+    void* memory = objects_.Allocate(sizeof(DexString));
+    char* bytes = AllocStringPayload(utf8.size() + 1);
+    if (!memory || !bytes) {
+        objects_.Free(memory);
+        objects_.Free(bytes);
+        return nullptr;
+    }
     std::memcpy(bytes, utf8.data(), utf8.size());
     bytes[utf8.size()] = '\0';
     auto* string = new (memory) DexString();
@@ -722,6 +787,10 @@ DexString* DexClassLinker::NewString(const std::string& utf8) {
     for (unsigned char byte : utf8) {
         if (byte >= 0x80) { string->ascii = false; break; }
     }
+    if (string->ascii) {
+        string->utf16_length = string->length;
+        string->utf16_length_computed = true;
+    }
     return string;
 }
 
@@ -730,10 +799,14 @@ DexClassObject* DexClassLinker::GetClassObject(DexClass* klass) {
     if (klass->class_object != nullptr) {
         return static_cast<DexClassObject*>(klass->class_object);
     }
-    void* mem = heap_.Allocate(sizeof(DexClassObject));
+    std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
+    if (klass->class_object != nullptr) {
+        return static_cast<DexClassObject*>(klass->class_object);
+    }
+    void* mem = objects_.Allocate(sizeof(DexClassObject));
     if (mem == nullptr) return nullptr;
     auto* obj = new (mem) DexClassObject();
-    obj->clazz = FindClass("Ljava/lang/Class;");  // null if the framework is not loaded
+    obj->clazz = ClassClass();  // null if the framework is not loaded
     obj->represented = klass;
     klass->class_object = obj;
     class_objects_[obj] = klass;
@@ -742,6 +815,7 @@ DexClassObject* DexClassLinker::GetClassObject(DexClass* klass) {
 
 DexClass* DexClassLinker::ClassFromObject(DexObject* obj) const {
     if (obj == nullptr) return nullptr;
+    std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
     auto it = class_objects_.find(obj);
     return it != class_objects_.end() ? it->second : nullptr;
 }
@@ -750,6 +824,7 @@ bool DexClassLinker::IsRegisteredClass(const DexClass* klass) const {
     if (klass == nullptr) return false;
     const size_t slot = (reinterpret_cast<uintptr_t>(klass) >> 4) % registered_class_cache_.size();
     if (registered_class_cache_[slot].load(std::memory_order_relaxed) == klass) return true;
+    std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
     if (live_classes_.count(klass) == 0) return false;
     registered_class_cache_[slot].store(klass, std::memory_order_relaxed);
     return true;
@@ -801,16 +876,53 @@ DexClass* DexClassLinker::GetOrCreateProxyClass(const std::vector<DexClass*>& in
 DexClass* DexClassLinker::ClassOfObject(const DexObject* obj) const {
     if (obj == nullptr) return nullptr;
 
-    // A DexClass passed as DexObject shares offset 0; check before dereferencing.
-    if (live_classes_.count(reinterpret_cast<const DexClass*>(obj)) != 0) return nullptr;
-
+    // Fast path: a DexClass passed as DexObject has `descriptor` (char*) at offset 0,
+    // which can never match an entry in registered_class_cache_.
     DexClass* klass = obj->clazz;
-    // Validate the class; stale handles pass null checks but fault on use.
-    return IsRegisteredClass(klass) ? klass : nullptr;
+    if (klass != nullptr) {
+        const size_t slot =
+            (reinterpret_cast<uintptr_t>(klass) >> 4) % registered_class_cache_.size();
+        if (registered_class_cache_[slot].load(std::memory_order_relaxed) == klass) {
+            return klass;
+        }
+    }
+
+    std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
+    if (live_classes_.count(reinterpret_cast<const DexClass*>(obj)) != 0) return nullptr;
+    if (klass == nullptr || live_classes_.count(klass) == 0) return nullptr;
+    const size_t slot = (reinterpret_cast<uintptr_t>(klass) >> 4) % registered_class_cache_.size();
+    registered_class_cache_[slot].store(klass, std::memory_order_relaxed);
+    return klass;
+}
+
+void DexClassLinker::VisitRoots(const std::function<void(DexObject*)>& visit) const {
+    {
+        std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
+        for (const DexClass* klass : live_classes_) {
+            if (klass->class_object != nullptr) visit(klass->class_object);
+            const size_t count = std::min(klass->static_fields.size(), klass->static_values.size());
+            for (size_t i = 0; i < count; ++i) {
+                if (klass->static_fields[i].primitive == art::Primitive::kPrimNot) {
+                    visit(klass->static_values[i].l);
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(strings_mutex_);
+        for (const auto& entry : strings_) visit(entry.second);
+    }
+    {
+        std::lock_guard<std::mutex> lock(annotations_mutex_);
+        for (const auto& entry : declared_annotations_cache_) {
+            for (DexObject* obj : entry.second) visit(obj);
+        }
+    }
 }
 
 DexClassLinker::BadReceiver DexClassLinker::ClassifyObject(const DexObject* obj) const {
     if (obj == nullptr) return BadReceiver::kNull;
+    std::lock_guard<std::recursive_mutex> load_lock(class_load_mutex_);
     if (live_classes_.count(reinterpret_cast<const DexClass*>(obj)) != 0) {
         return BadReceiver::kIsAClass;
     }

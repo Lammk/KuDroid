@@ -58,12 +58,24 @@ public class AccessibleObject implements AnnotatedElement {
 
     @Override
     public <T extends java.lang.annotation.Annotation> T getAnnotation(Class<T> annotationClass) {
+        return getDeclaredAnnotation(annotationClass);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T extends java.lang.annotation.Annotation> T getDeclaredAnnotation(
+            Class<T> annotationClass) {
+        if (annotationClass == null) throw new NullPointerException();
+        for (java.lang.annotation.Annotation ann : getDeclaredAnnotations()) {
+            if (ann != null && annotationClass.equals(ann.annotationType())) {
+                return (T) ann;
+            }
+        }
         return null;
     }
 
     @Override
     public java.lang.annotation.Annotation[] getAnnotations() {
-        return new java.lang.annotation.Annotation[0];
+        return getDeclaredAnnotations();
     }
 
     @Override
@@ -74,6 +86,6 @@ public class AccessibleObject implements AnnotatedElement {
     @Override
     public boolean isAnnotationPresent(
             Class<? extends java.lang.annotation.Annotation> annotationClass) {
-        return false;
+        return getAnnotation(annotationClass) != null;
     }
 }

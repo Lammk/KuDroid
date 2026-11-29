@@ -22,6 +22,7 @@
 #include "dex/modifiers.h"
 
 #include "kudroid/kuart/DexClassLinker.h"
+#include "kudroid/kuart/GcThreads.h"
 #include "kudroid/kuart/DexClassObject.h"
 #include "kudroid/kuart/LibCore.h"
 #include "kudroid/kuart/VmLock.h"
@@ -208,8 +209,13 @@ const char* DexJniEnv::MethodShorty(const DexMethod* method) {
         method->dex_file->GetMethodId(method->dex_method_index));
 }
 
+// Per-thread JNI attachment state (true on the VM creator thread, Java threads,
+// and native threads that called AttachCurrentThread*).
+thread_local bool t_jni_attached = false;
+
 DexJniEnv::DexJniEnv(DexClassLinker* linker, Interpreter* interpreter)
     : linker_(linker), interpreter_(interpreter) {
+    t_jni_attached = true;
     InitFunctionTable();
 }
 
@@ -219,18 +225,27 @@ namespace {
 // Per-thread local-ref frames (ART's JNIEnvExt equivalent): lock-free,
 // invisible across threads. The outermost frame is created lazily per
 // thread so a thread that never touches JNI allocates nothing.
-thread_local std::vector<std::vector<DexObject*>> t_local_frames;
+//
+// The pending exception (ART's Thread::Current()->GetException() equivalent) sits
+// beside them. The interpreter's own slot is already thread_local; both slots are
+// written/read together below, so the merge stays thread-confined on every thread.
+struct JniThreadRefs {
+    std::vector<std::vector<DexObject*>> frames;
+    DexObject* pending_exception = nullptr;
+
+    // Visible to the collector for as long as the storage lives.
+    JniThreadRefs() { GcThreads::PublishJniReferences(&frames, &pending_exception); }
+    ~JniThreadRefs() { GcThreads::PublishJniReferences(nullptr, nullptr); }
+    JniThreadRefs(const JniThreadRefs&) = delete;
+    JniThreadRefs& operator=(const JniThreadRefs&) = delete;
+};
+thread_local JniThreadRefs t_jni_refs;
 
 std::vector<std::vector<DexObject*>>& ThreadLocalFrames() {
-    if (t_local_frames.empty()) t_local_frames.emplace_back();
-    return t_local_frames;
+    auto& frames = t_jni_refs.frames;
+    if (frames.empty()) frames.emplace_back();
+    return frames;
 }
-
-// Per-thread pending exception (ART's Thread::Current()->GetException()
-// equivalent). The interpreter's own slot is already thread_local; both
-// slots are written/read together below, so the merge below stays
-// thread-confined on every thread.
-thread_local DexObject* t_pending_exception = nullptr;
 
 // Releases every local reference a native method created once it returns, as the
 // JNI spec requires. Without it a thread that keeps calling into native code (a
@@ -250,6 +265,17 @@ struct LocalRefScope {
     LocalRefScope& operator=(const LocalRefScope&) = delete;
 };
 }  // namespace
+
+void DexJniEnv::AttachThread() { t_jni_attached = true; }
+
+void DexJniEnv::DetachThread() {
+    t_jni_refs.frames.clear();
+    t_jni_refs.pending_exception = nullptr;
+    t_jni_attached = false;
+    LibCoreClearCurrentThread();
+}
+
+bool DexJniEnv::IsThreadAttached() { return t_jni_attached; }
 
 jobject DexJniEnv::AddLocalRef(DexObject* obj) {
     if (obj == nullptr) return nullptr;
@@ -272,8 +298,36 @@ jobject DexJniEnv::AddLocalRef(DexObject* obj) {
 jobject DexJniEnv::AddGlobalRef(DexObject* obj) {
     if (obj == nullptr) return nullptr;
     std::lock_guard<std::mutex> lock(global_refs_mutex_);
-    global_refs_.insert(obj);
+    ++global_refs_[obj];
     return AsHandle(obj);
+}
+
+jweak DexJniEnv::AddWeakGlobalRef(DexObject* obj) {
+    if (obj == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(global_refs_mutex_);
+    ++weak_global_refs_[obj];
+    return reinterpret_cast<jweak>(AsHandle(obj));
+}
+
+void DexJniEnv::DeleteWeakGlobalRef(jweak ref) {
+    DexObject* obj = AsObject(ref);
+    if (obj == nullptr) return;
+    std::lock_guard<std::mutex> lock(global_refs_mutex_);
+    auto it = weak_global_refs_.find(obj);
+    if (it != weak_global_refs_.end() && --it->second == 0) weak_global_refs_.erase(it);
+}
+
+void DexJniEnv::PinArray(DexObject* array) {
+    if (array == nullptr) return;
+    std::lock_guard<std::mutex> lock(global_refs_mutex_);
+    ++pinned_arrays_[array];
+}
+
+void DexJniEnv::UnpinArray(DexObject* array) {
+    if (array == nullptr) return;
+    std::lock_guard<std::mutex> lock(global_refs_mutex_);
+    auto it = pinned_arrays_.find(array);
+    if (it != pinned_arrays_.end() && --it->second == 0) pinned_arrays_.erase(it);
 }
 
 void DexJniEnv::DeleteLocalRef(jobject ref) {
@@ -293,7 +347,8 @@ void DexJniEnv::DeleteGlobalRef(jobject ref) {
     DexObject* obj = AsObject(ref);
     if (obj == nullptr) return;
     std::lock_guard<std::mutex> lock(global_refs_mutex_);
-    global_refs_.erase(obj);
+    auto it = global_refs_.find(obj);
+    if (it != global_refs_.end() && --it->second == 0) global_refs_.erase(it);
 }
 
 void DexJniEnv::PushLocalFrame() { ThreadLocalFrames().emplace_back(); }
@@ -311,17 +366,17 @@ size_t DexJniEnv::NumLocalRefs() const {
 }
 
 void DexJniEnv::SetPendingException(DexObject* ex) {
-    t_pending_exception = ex;
+    t_jni_refs.pending_exception = ex;
     if (interpreter_ != nullptr) interpreter_->SetPendingException(ex);
 }
 
 DexObject* DexJniEnv::pending_exception() const {
-    if (t_pending_exception != nullptr) return t_pending_exception;
+    if (t_jni_refs.pending_exception != nullptr) return t_jni_refs.pending_exception;
     return interpreter_ != nullptr ? interpreter_->pending_exception() : nullptr;
 }
 
 void DexJniEnv::ClearException() {
-    t_pending_exception = nullptr;
+    t_jni_refs.pending_exception = nullptr;
     last_error_.clear();
     if (interpreter_ != nullptr) interpreter_->ClearPendingException();
 }
@@ -456,6 +511,7 @@ void LogJnibridgeInvokeArgs(DexClassLinker* linker, const DexValue* args, size_t
 }
 
 DexValue DexJniEnv::CallNative(DexMethod* method, const DexValue* args, size_t num_args) {
+    t_jni_attached = true;
     DexValue result;
     if (method == nullptr) return result;
 
@@ -648,13 +704,14 @@ DexValue DexJniEnv::CallNative(DexMethod* method, const DexValue* args, size_t n
                       static_cast<unsigned long long>(memory_after.process_resident_bytes),
                       static_cast<unsigned long long>(memory_after.process_available_bytes),
                       static_cast<unsigned long long>(memory_after.available_bytes),
-                      memory_after.low_memory ? 1 : 0, shorty[0] == 'Z' ? (ret != 0 ? 1 : 0) : -1);
+                      memory_after.low_memory ? 1 : 0,
+                      shorty[0] == 'Z' ? (static_cast<uint8_t>(ret) != 0 ? 1 : 0) : -1);
         kudroid_persistent_breadcrumb(breadcrumb);
         if (hotTrace) native_call_stage("before-result-decode");
     }
     switch (shorty[0]) {
         case 'V': break;
-        case 'Z': result = DexValue::Int(ret != 0 ? 1 : 0); break;
+        case 'Z': result = DexValue::Int(static_cast<uint8_t>(ret) != 0 ? 1 : 0); break;
         case 'B': result = DexValue::Int(static_cast<int8_t>(ret)); break;
         case 'C': result = DexValue::Int(static_cast<uint16_t>(ret)); break;
         case 'S': result = DexValue::Int(static_cast<int16_t>(ret)); break;
@@ -683,7 +740,18 @@ DexValue DexJniEnv::CallNative(DexMethod* method, const DexValue* args, size_t n
                 result = DexValue::Ref(nullptr);
                 break;
             }
-            result = DexValue::Ref(reinterpret_cast<DexObject*>(ret));
+            {
+                DexObject* obj = reinterpret_cast<DexObject*>(ret);
+                // A jclass returned where an object is expected is its Class object.
+                if (obj != nullptr && linker_ != nullptr &&
+                    linker_->ClassifyObject(obj) == DexClassLinker::BadReceiver::kIsAClass) {
+                    if (DexClassObject* as_object = linker_->GetClassObject(
+                            const_cast<DexClass*>(reinterpret_cast<const DexClass*>(obj)))) {
+                        obj = as_object;
+                    }
+                }
+                result = DexValue::Ref(obj);
+            }
             break;
         default:
             last_error_ = std::string("unknown return shorty '") + shorty[0] + "' in " +
@@ -1015,7 +1083,11 @@ DexObject* DexJniEnv::NewObjectA(DexClass* klass, DexMethod* ctor, const jvalue*
     if (interpreter_ != nullptr && !interpreter_->EnsureInitialized(klass)) return nullptr;
     DexObject* obj = linker_->AllocObject(klass);
     if (obj == nullptr) return nullptr;
+    // Held while the constructor runs; a constructor may overwrite its `this` register.
+    GcHandleScope handles;
+    handles.Hold(obj);
     if (ctor != nullptr) CallJavaA(obj, ctor, args, /*virtual_dispatch=*/false);
+    if (pending_exception() != nullptr) return nullptr;
     return obj;
 }
 

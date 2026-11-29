@@ -618,6 +618,10 @@ extern "C" void kudroid_dispatch_delete_backward(void) {
     kuart_dispatch_delete_backward();
 }
 
+extern "C" void kudroid_dispatch_back(void) {
+    kuart_dispatch_back();
+}
+
 // Gentle Crash API
 // ─────────────────────────────────────────────────────────────────────────────
 extern "C" int kudroid_has_crashed(void) {

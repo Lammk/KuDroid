@@ -50,4 +50,20 @@ public final class ComponentName implements Parcelable, Cloneable, Comparable<Co
         out.writeString(mPackage);
         out.writeString(mClass);
     }
+
+    public static final Parcelable.Creator<ComponentName> CREATOR =
+            new Parcelable.Creator<ComponentName>() {
+                @Override
+                public ComponentName createFromParcel(Parcel in) {
+                    String pkg = in.readString();
+                    String cls = in.readString();
+                    if (pkg == null || cls == null) return null;
+                    return new ComponentName(pkg, cls);
+                }
+
+                @Override
+                public ComponentName[] newArray(int size) {
+                    return new ComponentName[size];
+                }
+            };
 }

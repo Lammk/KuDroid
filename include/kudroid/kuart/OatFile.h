@@ -83,9 +83,10 @@ public:
     static constexpr size_t kMaxEntries = 65536;
 
     // Bumped whenever the on-disk layout or the meaning of a field changes, so an old
-    // file is rejected rather than misread.
+    // file is rejected rather than misread. Also bumped when the compiler accepts more
+    // bytecode, since a stored refusal would otherwise keep a now-compilable method out.
     static constexpr uint32_t kMagic = 0x4B554F41;  // "KUOA"
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 3;
 
 private:
     struct Key {

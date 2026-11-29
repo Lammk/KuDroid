@@ -30,6 +30,13 @@ public final class Constructor<T> extends AccessibleObject {
     // isAccessible()/setAccessible() come from AccessibleObject, which is also the type
     // apps reference when they unlock several members at once.
 
+    public native boolean isVarArgs();
+
+    public native boolean isSynthetic();
+
+    @Override
+    public native java.lang.annotation.Annotation[] getDeclaredAnnotations();
+
     public Class<?>[] getExceptionTypes() {
         return new Class<?>[0];
     }
