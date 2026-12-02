@@ -549,6 +549,25 @@ struct NativeMethodMonitorGuard {
         if (obj != nullptr) Monitor::Exit(obj);
     }
 };
+
+// TEMP diagnostic: names each Java throw and catch, bounded.
+void TraceJavaException(const char* what, const DexObject* ex, const DexMethod* method, uint32_t pc) {
+    static std::atomic<int> s_lines{0};
+    if (s_lines.fetch_add(1, std::memory_order_relaxed) >= 3000) return;
+    std::string message;
+    if (ex != nullptr && ex->clazz != nullptr) {
+        if (const DexField* f = ex->clazz->FindInstanceField("message", "Ljava/lang/String;")) {
+            const auto* s = reinterpret_cast<const DexString*>(ex->GetField<DexObject*>(f->offset_or_slot));
+            if (s != nullptr && s->utf8 != nullptr) message.assign(s->utf8, std::min<size_t>(s->length, 160));
+        }
+    }
+    std::fprintf(stderr, "[KuART][%s] %s in %s.%s pc=%u%s%s\n", what,
+                 ex != nullptr && ex->clazz != nullptr ? ex->clazz->PrettyName().c_str() : "?",
+                 method != nullptr && method->declaring_class != nullptr
+                     ? method->declaring_class->PrettyName().c_str() : "?",
+                 method != nullptr && method->name != nullptr ? method->name : "?", pc,
+                 message.empty() ? "" : " msg=", message.c_str());
+}
 }  // namespace
 
 #include "interpreter/Resolution.inc"
@@ -1190,6 +1209,7 @@ DexValue Interpreter::ExecuteFrame(DexFrame* frame) {
         uint32_t handler_pc = 0;
         if (!FindCatchHandler(accessor, method, frame->dex_pc(), &handler_pc)) return result;
 
+        TraceJavaException("CATCH", tls.pending_exception, method, frame->dex_pc());
         frame->set_caught_exception(tls.pending_exception);
         tls.pending_exception = nullptr;
         tls.pending_exception_trace.clear();

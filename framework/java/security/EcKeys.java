@@ -7,6 +7,44 @@ final class EcKeys {
     private EcKeys() {}
     static PublicKey publicKey(byte[] der) throws InvalidKeySpecException { return new Public(der); }
     static PrivateKey privateKey(byte[] der) throws InvalidKeySpecException { return new Private(der); }
+    static PublicKey publicKey(ECPublicKeySpec spec) throws InvalidKeySpecException {
+        ECParameterSpec supplied = spec.getParams();
+        int bits = supplied.getCurve().getField().getFieldSize();
+        String prefix;
+        switch (bits) {
+            case 256: prefix = "3059301306072a8648ce3d020106082a8648ce3d03010703420004"; break;
+            case 384: prefix = "3076301006072a8648ce3d020106052b8104002203620004"; break;
+            case 521: prefix = "30819b301006072a8648ce3d020106052b810400230381860004"; break;
+            default: throw new InvalidKeySpecException("Unsupported EC group");
+        }
+        ECParameterSpec expected = parameters(bits);
+        if (!expected.getCurve().equals(supplied.getCurve()) ||
+                !expected.getGenerator().equals(supplied.getGenerator()) ||
+                !expected.getOrder().equals(supplied.getOrder()) ||
+                expected.getCofactor() != supplied.getCofactor()) {
+            throw new InvalidKeySpecException("Unsupported EC group");
+        }
+
+        // The prefix is the DER SubjectPublicKeyInfo header for the named curve.
+        byte[] header = number(prefix).toByteArray();
+        int width = (bits + 7) / 8;
+        byte[] der = java.util.Arrays.copyOf(header, header.length + 2 * width);
+        ECPoint point = spec.getW();
+        writeCoordinate(point.getAffineX(), der, header.length, width, bits);
+        writeCoordinate(point.getAffineY(), der, header.length + width, width, bits);
+        return publicKey(der);
+    }
+
+    private static void writeCoordinate(BigInteger value, byte[] der, int offset,
+                                        int width, int bits) throws InvalidKeySpecException {
+        if (value.signum() < 0 || value.bitLength() > bits) {
+            throw new InvalidKeySpecException("EC coordinate out of range");
+        }
+        byte[] encoded = value.toByteArray();
+        int length = Math.min(width, encoded.length);
+        System.arraycopy(encoded, encoded.length - length, der, offset + width - length, length);
+    }
+
     private static abstract class Material {
         final byte[] encoded;
         final byte[][] info;

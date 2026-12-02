@@ -74,6 +74,18 @@ bool InvokeEc(Interpreter* interp, const char* name, const DexValue* args, size_
         if (!valid) { result->l = nullptr; return true; }
         return ReturnByteArrays(interp, {{static_cast<uint8_t>(info.bits >> 8), static_cast<uint8_t>(info.bits)}, info.point, info.scalar}, result);
     }
+    if (!std::strcmp(name, "deriveEcSecret") && count == 2) {
+        auto* key = Bytes(args[0]);
+        auto* peer = Bytes(args[1]);
+        CryptoBytes secret;
+        bool valid = false;
+        if (key && peer) {
+            VmLockRelease release;
+            valid = DeriveEcSecret(key->Data(), key->length, peer->Data(), peer->length, &secret);
+        }
+        if (!valid) { result->l = nullptr; return true; }
+        return ReturnBytes(interp, secret, result);
+    }
     if (!std::strcmp(name, "signEc") && count == 3) {
         auto* hash = reinterpret_cast<DexString*>(args[0].l);
         auto* key = Bytes(args[1]); auto* message = Bytes(args[2]); std::vector<uint8_t> signature;

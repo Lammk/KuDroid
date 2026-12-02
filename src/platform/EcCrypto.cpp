@@ -122,6 +122,35 @@ bool InspectEcKey(const uint8_t* der, size_t length, bool privateKey, EcKeyInfo*
 #endif
 }
 
+bool DeriveEcSecret(const uint8_t* privateDer, size_t privateLength,
+                    const uint8_t* publicDer, size_t publicLength,
+                    std::vector<uint8_t>* secret) {
+#if defined(__APPLE__)
+    if (!kudroid_ec_crypto) return false;
+    Output result;
+    if (kudroid_ec_crypto(5, 0, nullptr, privateDer, privateLength, publicDer, publicLength,
+                         nullptr, 0, &result.bytes, &result.size) != 1 ||
+        (result.size != 32 && result.size != 48 && result.size != 66)) return false;
+    const auto* data = static_cast<const uint8_t*>(result.bytes);
+    secret->assign(data, data + result.size);
+    return true;
+#elif defined(KUDROID_HAS_OPENSSL)
+    auto local = keyFromDer(privateDer, privateLength, true);
+    auto peer = keyFromDer(publicDer, publicLength, false);
+    if (!local || !peer) return false;
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> context(
+        EVP_PKEY_CTX_new(local.get(), nullptr), EVP_PKEY_CTX_free);
+    size_t size = 0;
+    if (!context || EVP_PKEY_derive_init(context.get()) != 1 ||
+        EVP_PKEY_derive_set_peer(context.get(), peer.get()) != 1 ||
+        EVP_PKEY_derive(context.get(), nullptr, &size) != 1) return false;
+    secret->resize(size);
+    return EVP_PKEY_derive(context.get(), secret->data(), &size) == 1 && size == secret->size();
+#else
+    return false;
+#endif
+}
+
 bool SignEc(const char* hash, const uint8_t* der, size_t length,
             const uint8_t* message, size_t messageLength, std::vector<uint8_t>* signature) {
 #if defined(__APPLE__)

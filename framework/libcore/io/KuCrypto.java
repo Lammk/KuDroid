@@ -14,6 +14,7 @@ public final class KuCrypto {
     public static native boolean ecAvailable();
     public static native byte[][] generateEcKeyPair(int bits);
     public static native byte[][] inspectEcKey(byte[] encoded, boolean privateKey);
+    public static native byte[] deriveEcSecret(byte[] privateKey, byte[] peerKey);
     public static native byte[] signEc(String hash, byte[] encoded, byte[] message);
     public static native int verifyEc(String hash, byte[] encoded, byte[] message, byte[] signature);
 }

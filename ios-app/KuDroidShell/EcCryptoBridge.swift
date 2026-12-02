@@ -119,6 +119,20 @@ private func ecOperation<K: ECPrivateSigningKey>(_ type: K.Type, bits: Int, oper
         return (1, ecHeader(bits) + ecHeader(point.count) + point + privateKey.rawRepresentation)
     case 3: return (1, try ecSign(K(der: key), bits: bits, hash: hash, message: message))
     case 4: return (try ecVerify(K.Public(der: key), bits: bits, hash: hash, message: message, encoded: signature) ? 1 : 0, Data())
+    case 5:
+        let local = try K(der: key)
+        let peer = try K.Public(der: message)
+        let privateKey = try ecSecurityKey(local.publicKey.x963Representation + local.rawRepresentation,
+                                           bits: bits, privateKey: true)
+        let publicKey = try ecSecurityKey(peer.x963Representation, bits: bits, privateKey: false)
+        let parameters: [CFString: Any] = [:]
+        var error: Unmanaged<CFError>?
+        guard let secret = SecKeyCopyKeyExchangeResult(privateKey, .ecdhKeyExchangeStandard,
+            publicKey, parameters as CFDictionary, &error) else {
+            if let error { throw error.takeRetainedValue() }
+            throw ECBridgeError.unsupported
+        }
+        return (1, secret as Data)
     default: throw ECBridgeError.unsupported
     }
 }

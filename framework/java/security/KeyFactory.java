@@ -1,5 +1,6 @@
 package java.security;
 
+import java.security.spec.ECPublicKeySpec;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.KeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -20,6 +21,9 @@ public class KeyFactory {
     public final String getAlgorithm() { return algorithm; }
 
     public final PublicKey generatePublic(KeySpec spec) throws InvalidKeySpecException {
+        if ("EC".equals(algorithm) && spec instanceof ECPublicKeySpec) {
+            return EcKeys.publicKey((ECPublicKeySpec) spec);
+        }
         if (!(spec instanceof X509EncodedKeySpec))
             throw new InvalidKeySpecException("Expected an X.509 public key specification");
         byte[] encoded = ((X509EncodedKeySpec) spec).getEncoded();

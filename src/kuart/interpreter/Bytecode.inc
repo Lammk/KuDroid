@@ -1343,6 +1343,7 @@ DexValue Interpreter::RunBytecode(DexFrame* frame, const art::CodeItemDataAccess
                     return return_value;
                 }
                 tls.pending_exception = ex;
+                TraceJavaException("THROW", ex, method, dex_pc);
                 tls.last_error = std::string("throw ") +
                                  (ex->clazz != nullptr ? ex->clazz->PrettyName() : "?");
                 tls.pending_exception_trace.clear();

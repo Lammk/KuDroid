@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -612,7 +613,18 @@ extern "C" int kuart_init(const char* app_dir) {
         rt->interpreter->set_oat_profile(&rt->oat);
     }
 
-    GcCollector::Configure(&rt->linker, rt->jni.get(), GcCollector::ConfigFromEnvironment());
+    {
+        kudroid::kuart::GcConfig gc = GcCollector::ConfigFromEnvironment();
+#if defined(__APPLE__)
+        // ponytail: device builds verify the root set by default (marks and logs, frees
+        // nothing); replace with a persisted setting once sweep is enabled on devices.
+        if (std::getenv("KUDROID_GC") == nullptr) {
+            gc.mode = kudroid::kuart::GcMode::kVerify;
+            gc.floor_bytes = 32u << 20;
+        }
+#endif
+        GcCollector::Configure(&rt->linker, rt->jni.get(), gc);
+    }
     rt->ready = true;
     // Fault isolation is per-app: stale tids/counts/names from the previous
     // app misclassify (fail-closed budget exhaustion, false-critical on
